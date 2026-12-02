@@ -13,14 +13,23 @@ fi
 browser_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 tarball=$(realpath -e -- "$1")
 work=$(realpath -m -- "$2")
-source_dir=$work/firefox-153.7.0
+source_sha256=$(sha256sum <"$tarball")
+source_sha256=${source_sha256%% *}
+case $source_sha256 in
+    7f8715ee7de2cf36a156216a9b1c7f26d1653010e65793bb2fce66e12edb6ea0) version=153.7.0 ;;
+    824d5e0bbcae30825ee4ec3267d21018b01d33ac2fda50065de8c41153d4ec85) version=153.8.0 ;;
+    *)
+        printf 'Unrecognized Firefox ESR source tarball SHA-256.\n' >&2
+        exit 1
+        ;;
+esac
+source_dir=$work/firefox-$version
 jobs=${MMGA_FIREFOX_JOBS:-2}
 if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
     printf 'MMGA_FIREFOX_JOBS must be a positive integer.\n' >&2
     exit 2
 fi
 
-source_sha256=7f8715ee7de2cf36a156216a9b1c7f26d1653010e65793bb2fce66e12edb6ea0
 patches=(
     firefox-explicit-vaapi-without-v4l2.patch
     firefox-termux-va-rdd-broker.patch
@@ -42,20 +51,15 @@ fi
 patches_sha256=$(cd -- "$browser_dir/patches" && sha256sum -- "${patches[@]}" | sha256sum)
 stamp="$source_sha256 ${patches_sha256%% *}"
 if [[ ! -d $source_dir ]]; then
-    actual_sha256=$(sha256sum <"$tarball")
-    if [[ ${actual_sha256%% *} != "$source_sha256" ]]; then
-        printf 'Firefox source tarball SHA-256 mismatch.\n' >&2
-        exit 1
-    fi
     mkdir -p -- "$work"
     stage=$(mktemp -d "$work/firefox-source.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     tar -xf "$tarball" -C "$stage"
     for patch in "${patches[@]}"; do
-        patch --batch --forward -d "$stage/firefox-153.7.0" -p1 <"$browser_dir/patches/$patch"
+        patch --batch --forward --fuzz=0 -d "$stage/firefox-$version" -p1 <"$browser_dir/patches/$patch"
     done
-    printf '%s\n' "$stamp" >"$stage/firefox-153.7.0/.mmga-source"
-    mv -T -- "$stage/firefox-153.7.0" "$source_dir"
+    printf '%s\n' "$stamp" >"$stage/firefox-$version/.mmga-source"
+    mv -T -- "$stage/firefox-$version" "$source_dir"
 else
     if [[ ! -f $source_dir/.mmga-source || $(<"$source_dir/.mmga-source") != "$stamp" ]]; then
         printf 'Source or patches changed. Use a fresh build directory.\n' >&2
