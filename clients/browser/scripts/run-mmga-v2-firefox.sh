@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--serial ADB_SERIAL] CONTAINER FIREFOX_EOS_TAR_XZ AVC_300_MP4 NEW_EVIDENCE_DIR\n' "${0##*/}"
+    printf 'Usage: %s [--serial ADB_SERIAL] [--archive-sha256 SHA256] CONTAINER FIREFOX_EOS_TAR_XZ AVC_300_MP4 NEW_EVIDENCE_DIR\n' "${0##*/}"
     printf '       %s [--serial ADB_SERIAL] --stock-apt CONTAINER AVC_300_MP4 NEW_EVIDENCE_DIR\n' "${0##*/}"
     printf '       %s [--serial ADB_SERIAL] --stock-apt-default CONTAINER AVC_300_MP4 NEW_EVIDENCE_DIR\n' "${0##*/}"
     printf '       %s [--serial ADB_SERIAL] --stock-apt-web CONTAINER NEW_EVIDENCE_DIR\n' "${0##*/}"
@@ -16,8 +16,13 @@ if [[ ${1:-} == --serial && $# -ge 2 ]]; then
 fi
 if [[ ${1:-} == --help ]]; then usage; exit; fi
 mode=eos
+expected_archive_hash=94bae9a529a8290cf0f5b70d8caaec399fb57fa46c0b8340fb197eccb60c41da
 case ${1:-} in
     --stock-apt|--stock-apt-default|--stock-apt-web) mode=${1#--}; shift ;;
+    --archive-sha256)
+        [[ ${2:-} =~ ^[0-9a-f]{64}$ ]] || { usage >&2; exit 2; }
+        expected_archive_hash=$2
+        shift 2 ;;
 esac
 [[ ${1:-} =~ ^[[:alnum:]][[:alnum:]_-]*$ ]] || { usage >&2; exit 2; }
 container=$1
@@ -46,8 +51,8 @@ archive_hash=-
 if [[ -n $archive ]]; then
     archive_hash=$(sha256sum <"$archive")
     archive_hash=${archive_hash%% *}
-    if [[ $archive_hash != 94bae9a529a8290cf0f5b70d8caaec399fb57fa46c0b8340fb197eccb60c41da ]]; then
-        printf 'Unrecognized Firefox ESR 153.7.0 EOS archive.\n' >&2
+    if [[ $archive_hash != "$expected_archive_hash" ]]; then
+        printf 'Firefox ESR EOS archive SHA-256 does not match the expected build.\n' >&2
         exit 2
     fi
 fi
