@@ -11,7 +11,7 @@ apt-get install -y --no-install-recommends \
     pipewire pipewire-alsa pipewire-pulse wireplumber plasma-pa \
     xdg-desktop-portal xdg-desktop-portal-kde powerdevil kscreen \
     systemsettings kde-config-screenlocker konsole dolphin kate ark kio-extras \
-    xdg-user-dirs kimageformat6-plugins polkit-kde-agent-1 \
+    xdg-user-dirs xdg-utils kimageformat6-plugins polkit-kde-agent-1 \
     libcanberra-pulse gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     sound-theme-freedesktop locales fonts-noto-cjk fonts-noto-color-emoji \
     language-pack-zh-hans language-pack-kde-zh-hans qt6-translations-l10n \

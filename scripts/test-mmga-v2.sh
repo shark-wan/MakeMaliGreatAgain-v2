@@ -4,24 +4,31 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage: test-mmga-v2.sh [--serial HOST:PORT_OR_USB_SERIAL] [--mesa-deb MESA_DEB] [--developer-runtime] CONTAINER NEW_EVIDENCE_DIR
+       test-mmga-v2.sh [--serial HOST:PORT_OR_USB_SERIAL] [--mesa-deb MESA_DEB] --manual-start CONTAINER NEW_EVIDENCE_DIR
        test-mmga-v2.sh [--serial HOST:PORT_OR_USB_SERIAL] [--mesa-deb MESA_DEB] --host-only NEW_EVIDENCE_DIR
 HELP
 }
 
 serial=127.0.0.1:5555
 mode=release
+expected_run_at_boot=1
 mesa_deb=
 while (( $# )); do
     case $1 in
         --serial) (( $# >= 2 )) || { usage >&2; exit 2; }; serial=$2; shift 2;;
         --mesa-deb) (( $# >= 2 )) || { usage >&2; exit 2; }; mesa_deb=$2; shift 2;;
         --developer-runtime) mode=developer-runtime; shift;;
+        --manual-start) expected_run_at_boot=0; shift;;
         --host-only) mode=host-only; shift;;
         --help) usage; exit;;
         --*) usage >&2; exit 2;;
         *) break;;
     esac
 done
+if [[ $expected_run_at_boot == 0 && $mode != release ]]; then
+    printf '%s\n' '--manual-start requires release runtime validation.' >&2
+    exit 2
+fi
 if [[ $mode == host-only ]]; then
     (( $# == 1 )) || { usage >&2; exit 2; }
 else
@@ -163,7 +170,7 @@ ANDROID
     fi
 fi
 
-run_guest root 35s container.txt <<'GUEST'
+run_guest root 35s container.txt "$expected_run_at_boot" <<'GUEST'
 set -euo pipefail
 export LC_ALL=C
 set -x
@@ -172,7 +179,7 @@ set -x
 df --block-size=1 --output=source,fstype,size,used,avail,pcent,target /
 config=/run/droidspaces/container.config
 for setting in net_mode=host disable_ipv6=0 dns_servers=8.8.8.8 enable_android_storage=1 \
-        enable_hw_access=1 enable_anland=1 privileged=full run_at_boot=1; do
+        enable_hw_access=1 enable_anland=1 privileged=full "run_at_boot=$4"; do
     [[ $(awk -F= -v key="${setting%%=*}" '$1 == key' "$config") == "$setting" ]]
 done
 grep -Ex 'nameserver[[:blank:]]+8\.8\.8\.8' /etc/resolv.conf
@@ -193,7 +200,7 @@ done
 test "$(dpkg-query -W -f='${db:Status-Status}/${Architecture}' firefox)" = installed/arm64
 test -x /usr/lib/firefox/firefox
 test "$(readlink -f /etc/alternatives/x-www-browser)" = "$(readlink -f /usr/bin/firefox)"
-test "$(LANG=zh_CN.UTF-8 locale charmap)" = UTF-8
+test "$(LC_ALL=zh_CN.UTF-8 locale charmap)" = UTF-8
 locale -a | awk '/^en_US\.utf8$/ { en=1 } /^zh_CN\.utf8$/ { zh=1 } END { exit !(en && zh) }'
 grep -Fx LANG=zh_CN.UTF-8 /etc/locale.conf
 test "$(getent passwd MMGA | cut -d: -f7)" = /bin/bash

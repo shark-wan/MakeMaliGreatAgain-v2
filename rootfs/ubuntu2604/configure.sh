@@ -92,7 +92,9 @@ install -d -m 0755 /mnt/mmga-share
 assert_installed kde-plasma-desktop
 assert_installed sudo
 assert_installed firefox
+assert_installed xdg-utils
 test -x /usr/lib/firefox/firefox
+test -x /usr/bin/xdg-mime
 [[ -z $(unwanted_packages) ]]
 [[ -z $(dpkg --audit) ]]
 apt-get check
