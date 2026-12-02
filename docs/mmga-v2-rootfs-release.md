@@ -10,8 +10,10 @@ validation with Chrome already installed.
 ## Prepare OPD2407
 
 Use the qualified OPD2407 firmware with Droidspaces 7.2.0 and Anland 5.24.
-Build `mmga-opd2407-kernelsu-v2.0.0.zip` and verify it against the module's
-checksum manifest. For an existing installation, use KernelSU Manager to remove any
+Download `mmga-opd2407-kernelsu-v2.0.0.zip` and `SHA256SUMS` from the
+[v2.0.0 Release](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0)
+or build it locally. Verify the archive against the corresponding checksum manifest.
+For an existing installation, use KernelSU Manager to remove any
 previous MMGA modules. Install the one v2 ZIP and reboot to activate it.
 It registers as `mmga_v2` and runs the Android capability probe, OPD2407
 Kbase adapter, Anland JNI overlay and MediaCodec service. Keep the original
@@ -29,8 +31,9 @@ default. Pass `--serial` for a USB-attached host.
 ## Verify the build outputs
 
 Follow the [source build instructions](v2-source-build.md) to generate the
-rootfs and integrated KernelSU ZIP. Run each checksum command in the output
-directory for its respective build.
+rootfs and, if needed, the integrated KernelSU ZIP. Run each checksum command
+in the output directory for its respective build. The downloaded ZIP is
+listed in the Release's shared `SHA256SUMS` manifest.
 
 ```bash
 set -euo pipefail

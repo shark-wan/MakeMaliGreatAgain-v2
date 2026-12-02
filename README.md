@@ -19,12 +19,12 @@ Chrome 是 v2.0.0 的默认浏览器，发行验收中的视频走软件解码�
 
 ## 构建和安装
 
-v2.0.0 的公开源码和构建产物说明在 [GitHub Release](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0)。Ubuntu 容器使用下方的构建步骤在本地组装。
+从 [v2.0.0 Release](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0) 获取源码、OPD2407 模块和校验清单。Ubuntu 容器使用下方的构建步骤在本地组装。
 
 首次安装和升级前，按机型核对启动条件，并保留可启动的旧容器和模块。[OPD2407 刷入与回滚](docs/v2-device-install.md#opd2407-刷入)
 
-1. 在 Linux 构建机准备签名校验过的 Ubuntu Server ARM64 底包、四组容器运行包，以及 OPD2407 的 Kbase、Anland JNI 和 MediaCodec 构建产物。[源码和构建输入](docs/v2-source-build.md)
-2. 用 KernelSU Manager 安装单个集成 v2 ZIP 并重启 Android。保留原版 Anland 5.24 APK，让模块加载匹配的 JNI。
+1. 在 Linux 构建机准备签名校验过的 Ubuntu Server ARM64 底包和四组容器运行包，构建 rootfs。[源码和构建输入](docs/v2-source-build.md)
+2. OPD2407 可以下载集成 v2 ZIP，也可从源码构建。用 KernelSU Manager 安装并重启 Android。保留原版 Anland 5.24 APK，让模块加载匹配的 JNI。
 3. 在 Droidspaces 以 `mmga-v2` 为容器名导入完成校验的 rootfs。为稀疏 ext4 镜像选择至少 16 GiB。首次进入 Plasma 后修改镜像预置的账户密码。[安装和验收](docs/mmga-v2-rootfs-release.md)
 
 容器启动后，从构建机运行验收脚本。它默认连接 `127.0.0.1:5555` 的 root ADB，也可用 `--serial` 指定 USB 设备。

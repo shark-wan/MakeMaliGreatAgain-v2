@@ -11,7 +11,7 @@ MMGA v2 的刷入指在 KernelSU Manager 安装模块 ZIP，并在 Droidspaces �
 ## OPD2407 刷入
 
 1. 用 [OPD2407 配置](mmga-v2-driver-selection.md#opd2407-kbase-pid-namespace-adapter) 核对固件、Kbase 模块、Android 内核和 Anland APK。如果更换固件，先重新跑能力探测。
-2. 在 KernelSU Manager 禁用或卸载旧 MMGA 模块，按提示重启使旧模块设置生效。确认原版 Anland 5.24 APK 仍安装，然后从本地安装匹配的 `mmga-opd2407-kernelsu-v2.0.0.zip` 并重启 Android。集成 ZIP 有自己的 Kbase、Anland 和 MediaCodec 服务。
+2. 从 [v2.0.0 Release](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0) 下载 `mmga-opd2407-kernelsu-v2.0.0.zip` 及 `SHA256SUMS`，或[从源码构建](v2-source-build.md#android-端)。在 KernelSU Manager 禁用或卸载旧 MMGA 模块，按提示重启使旧模块设置生效。确认原版 Anland 5.24 APK 仍安装，再安装已校验的新 ZIP 并重启 Android。集成 ZIP 有自己的 Kbase、Anland 和 MediaCodec 服务。
 3. 在 Droidspaces 新建名为 `mmga-v2` 的容器，选择已校验的 `mmga-ubuntu2604-kde-arm64.tar.gz`。确认主机网络、IPv6、DNS `8.8.8.8`、Android 存储、硬件访问、Anland 和 Full 权限，选 16 GiB 或以上的稀疏 ext4 镜像。导入预设默认启用开机自启，可在首次手动启动时暂时取消。
 4. 手动启动容器并打开 Anland，进入 Plasma 后修改默认密码。首次联网安装 Chrome 完成后，启用开机自启，再运行发行验收。检查输出中的图形、OpenCL 和 MediaCodec 结果，并重启确认桌面可用。[导入界面和验收](mmga-v2-rootfs-release.md)
 
