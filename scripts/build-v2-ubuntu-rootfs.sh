@@ -3,6 +3,7 @@ set -euo pipefail
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 profile=$project/rootfs/ubuntu2604
+udev_dropin=etc/systemd/system/systemd-udev-trigger.service.d/10-droidspaces.conf
 image=ubuntu-26.04-server-cloudimg-arm64-root.tar.xz
 cloud_keyring=${UBUNTU_CLOUD_KEYRING:-/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg}
 
@@ -80,6 +81,7 @@ install -m 0644 /etc/resolv.conf "$root/etc/resolv.conf"
 find "$root/etc/apt/sources.list.d" -mindepth 1 -maxdepth 1 -type f -delete
 install -Dm0644 "$profile/ubuntu.sources" "$root/etc/apt/sources.list.d/ubuntu.sources"
 install -Dm0644 "$profile/no-snap-or-gnome.pref" "$root/etc/apt/preferences.d/mmga-container"
+install -Dm0644 "$profile/systemd-udev-trigger-droidspaces.conf" "$root/$udev_dropin"
 
 if [[ -n ${MMGA_APT_ARCHIVES:-} ]]; then
     apt_archives=$(realpath -e -- "$MMGA_APT_ARCHIVES")
@@ -144,6 +146,8 @@ chroot "$1" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
 ISOLATED
 
 rm -rf -- "$root/tmp/mmga-build"
+cmp -s -- "$profile/systemd-udev-trigger-droidspaces.conf" "$root/$udev_dropin" ||
+    die 'The installed udev coldplug condition differs from the Droidspaces profile'
 printf 'nameserver 8.8.8.8\n' >"$root/etc/resolv.conf"
 cp -- "$profile/container.config" "$result/container.config"
 [[ $(stat -c '%s' "$result/container.config") -le 512 ]] || die 'Droidspaces preset exceeds one tar record'
@@ -158,11 +162,12 @@ tar --format=ustar --owner=0 --group=0 --mode=0644 --mtime=@0 \
     dd if="$work/preset.tar" bs=512 count=2 status=none
     tar --numeric-owner --xattrs --acls -cf - -C "$root" .
 } | gzip -n -1 >"$result/$name.tar.gz"
-tar -tf "$result/$name.tar.gz" | awk '
+tar -tf "$result/$name.tar.gz" | awk -v udev="./$udev_dropin" '
     NR == 1 && $0 != "container.config" { invalid=1 }
     /^(\.\/)*container\.config\/?$/ { presets++ }
-    END { exit (invalid || presets != 1) }
-' || die 'Expected exactly one container.config, as the first tar member'
+    $0 == udev { udev_dropins++ }
+    END { exit (invalid || presets != 1 || udev_dropins != 1) }
+' || die 'Expected container.config as the first tar member and one Droidspaces udev coldplug drop-in'
 (cd -- "$result" && sha256sum -- "$name.tar.gz" >SHA256SUMS)
 mv -T -- "$result" "$output"
 printf 'Ubuntu 26.04 ARM64 rootfs: %s/%s.tar.gz\n' "$output" "$name"
