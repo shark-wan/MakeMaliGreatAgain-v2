@@ -1,0 +1,27 @@
+[esr-control]
+[12-02 17:26:00.972] [3] handshake ok: decoder video/avc 640x368 transport=SHM
+MediaCodec decoder: c2.mtk.avc.decoder
+[12-02 17:26:01.206] [3] dequeueOutputBuffer unexpected: -10000
+[12-02 17:26:01.207] [3] session end: 4 units in, 0 frames out
+
+[mpv-control]
+[12-02 17:33:19.739] [5] handshake ok: decoder video/avc 640x368 transport=SHM
+MediaCodec decoder: c2.mtk.avc.decoder
+[12-02 17:33:19.860] [5] dequeueOutputBuffer unexpected: -10000
+[12-02 17:33:19.862] [5] session end: 7 units in, 0 frames out
+
+[mpv-mdp-owner]
+[12-02 17:35:46.416] [7] handshake ok: decoder video/avc 640x368 transport=SHM
+MediaCodec decoder: c2.mtk.avc.decoder
+[12-02 17:35:46.560] [7] dequeueOutputBuffer unexpected: -10000
+[12-02 17:35:46.560] [7] session end: 8 units in, 0 frames out
+
+[mpv-mdp-both]
+[12-02 17:38:03.379] [9] handshake ok: decoder video/avc 640x368 transport=SHM
+MediaCodec decoder: c2.mtk.avc.decoder
+[12-02 17:38:13.677] [9] session end: 302 units in, 300 frames out
+
+[esr-mdp-restored]
+[12-02 17:39:23.586] [12] handshake ok: decoder video/avc 640x368 transport=SHM
+MediaCodec decoder: c2.mtk.avc.decoder
+[12-02 17:39:33.723] [12] session end: 302 units in, 300 frames out

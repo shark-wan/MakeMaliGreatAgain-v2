@@ -5,6 +5,7 @@
 - 旧版 `mmga-ubuntu2604-kde-arm64.tar.gz` 已从 v2.0.0 发行附件撤回。旧归档包含构建时生成的 TLS 私钥，Ubuntu 与 Kubuntu 品牌镜像的再分发授权仍待核实。Release 保留源码、OPD2407 模块及其对应源码和校验清单。下方 v2.0.0 数据仍可用作回归基线。[公开发行](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0) · [Canonical 政策](https://canonical.com/legal/intellectual-property-policy)
 - 新候选从签名校验过的 Ubuntu 26.04 Server ARM64 底包组装。桌面包表改用 Goldzxcbug 的 Ubuntu 26.04 KDE 配方，固定至 `7b37ff3ef24b33fce71a55f68b4c2fe94f289b06`，保留上游 MIT 许可及署名。Anland KWin/Xwayland、PanVK、clvk 和 MediaCodec 继续使用 MMGA 的构建产物。[Goldzxcbug 配方](https://github.com/Goldzxcbug/Droidspaces-rootfs-Desktop-builder/blob/7b37ff3ef24b33fce71a55f68b4c2fe94f289b06/scripts/desktops/kde.sh) · [源码构建](docs/v2-source-build.md)
 - 新配方安装 Plasma 简体中文、Fcitx5 拼音和 Mozilla APT 版 Firefox，HTML、HTTP 和 HTTPS 默认关联到 Firefox。Firefox 浏览与 VA-API 硬解各自验收。[安装与验收](docs/mmga-v2-rootfs-release.md)
+- 初版 Gold 候选启动时，Ubuntu udev 冷插拔重设了 Android 共享的 MDP 节点权限，MediaCodec AVC 随后无法输出画面。rootfs 在 Droidspaces 内跳过 `systemd-udev-trigger.service`，联合验收记录该条件实际求值并核对服务未执行。[冷插拔实机对照](evidence/opd2407-gold-udev-coldplug-20261202/README.md) · [联合验收](scripts/test-mmga-v2.sh)
 
 源码快照保留开发记录、版本标识、构建锁、测试夹具和关键性能对照。历史条目中提到的部分实机日志和发布附件由内部项目归档保管。复验请使用仓库中的脚本和[源码构建说明](docs/v2-source-build.md)。
 

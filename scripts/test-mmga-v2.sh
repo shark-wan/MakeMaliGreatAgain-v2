@@ -182,6 +182,16 @@ for setting in net_mode=host disable_ipv6=0 dns_servers=8.8.8.8 enable_android_s
         enable_hw_access=1 enable_anland=1 privileged=full "run_at_boot=$4"; do
     [[ $(awk -F= -v key="${setting%%=*}" '$1 == key' "$config") == "$setting" ]]
 done
+coldplug=$(systemctl show systemd-udev-trigger.service --no-pager \
+    -p DropInPaths -p ConditionResult -p ConditionTimestampMonotonic -p ExecMainStartTimestampMonotonic)
+printf '%s\n' "$coldplug"
+if ! grep -Eq '^DropInPaths=(.* )?/etc/systemd/system/systemd-udev-trigger\.service\.d/10-droidspaces\.conf( .*|$)' <<<"$coldplug" ||
+   ! grep -Fxq 'ConditionResult=no' <<<"$coldplug" ||
+   ! grep -Eq '^ConditionTimestampMonotonic=[1-9][0-9]*$' <<<"$coldplug" ||
+   ! grep -Fxq 'ExecMainStartTimestampMonotonic=0' <<<"$coldplug"; then
+    printf '%s\n' 'The Droidspaces guest did not skip systemd udev coldplug at startup.' >&2
+    exit 1
+fi
 grep -Ex 'nameserver[[:blank:]]+8\.8\.8\.8' /etc/resolv.conf
 test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 0
 mountpoint -q /storage/emulated/0

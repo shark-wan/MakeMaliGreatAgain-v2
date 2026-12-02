@@ -1,0 +1,9 @@
+/dev/mdp_sync 19:1530 640:1000:1000 1796163894
+/dev/mtk_mdp 19:1202 640:1000:1000 1796163894
+LoadState=loaded
+ActiveState=inactive
+DropInPaths=/etc/systemd/system/systemd-udev-trigger.service.d/10-droidspaces.conf
+ConditionResult=no
+ExecMainStartTimestampMonotonic=0
+/dev/mdp_sync 19:1530 640:1000:1000 1796163894
+/dev/mtk_mdp 19:1202 640:1000:1000 1796163894
