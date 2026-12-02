@@ -16,7 +16,7 @@ MaliBridge、bionic-vulkan-wrapper、malisx2、Tessera 和 vulkan-wsi-layer 提�
 
 ## 许可与设备输入
 
-上游源码按各自路径保留许可证与版权。Anland 和 Termux:VA 的项目许可为 GPL-3.0，clvk/clspv 为 Apache-2.0，MMGA 的 OPD2407 内核模块标记为 GPL-2.0-only。Mesa、KWin、Xwayland 及其中的补丁按对应源码文件和包的许可处理。需单独核对未附带许可声明的 MMGA 自有实现及复制文件。
+MMGA 自有且未另行标注的代码和文档采用 MIT。上游代码按各自路径保留许可证与版权，详见[许可证与上游代码](v2-licenses.md)。
 
 原厂 Android 固件、原版 APK、Mali 内核驱动和厂商 Vulkan ICD 由设备或原始发行方提供。设备构建和性能对照使用这些输入，固定条件见[源码构建说明](v2-source-build.md)。
 
