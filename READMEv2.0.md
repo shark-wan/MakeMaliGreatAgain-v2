@@ -6,6 +6,7 @@
 
 - 公开版本包含 v1 沿用代码、v2 实现、固定上游版本、构建脚本和代表性实测数据。MMGA 自有且未另行标注的代码和文档采用 MIT。第三方许可、署名与源码来源按路径记录。[许可证与上游代码](docs/v2-licenses.md)
 - 刷入指南分开记录 OPD2407 安装步骤和其他 Mali 设备的移植流程。其他设备先探测 GPU、Kbase UAPI、页大小和内核 ABI，再准备设备对应的 Android 模块和 Linux 运行包。[设备准备与刷入](docs/v2-device-install.md)
+- rootfs 组装移除构建时生成的 TLS 私钥、证书与链接。每个导入的容器在启动时由 Ubuntu 的 `ssl-cert.service` 生成自己的证书。[构建配置](rootfs/ubuntu2604/configure.sh)
 
 ## 2026-12-02 · 源码发布准备
 

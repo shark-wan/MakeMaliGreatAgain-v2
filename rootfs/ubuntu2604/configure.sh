@@ -104,6 +104,10 @@ systemctl --root=/ mask --force \
     systemd-networkd.service systemd-networkd.socket systemd-resolved.service \
     netplan-wpa@.service wpa_supplicant.service ssh.service ssh.socket
 rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+# ssl-cert.service generates the keypair in each imported container.
+find /etc/ssl/certs -maxdepth 1 -type l \
+    \( -lname ssl-cert-snakeoil.pem -o -lname '*/ssl-cert-snakeoil.pem' \) -delete
+rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem
 rm -rf /snap /var/lib/snapd /var/cache/snapd
 rm -f /var/lib/dbus/machine-id
 truncate -s 0 /etc/machine-id
