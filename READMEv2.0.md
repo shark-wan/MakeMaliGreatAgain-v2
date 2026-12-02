@@ -1,5 +1,11 @@
 # MakeMaliGreatAgain v2.0 开发日志
 
+## 2026-12-02 · Gold KDE / Firefox rootfs 候选
+
+- 旧版 `mmga-ubuntu2604-kde-arm64.tar.gz` 已从 v2.0.0 发行附件撤回。旧归档包含构建时生成的 TLS 私钥，Ubuntu 与 Kubuntu 品牌镜像的再分发授权仍待核实。Release 保留源码、OPD2407 模块及其对应源码和校验清单。下方 v2.0.0 数据仍可用作回归基线。[公开发行](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0) · [Canonical 政策](https://canonical.com/legal/intellectual-property-policy)
+- 新候选从签名校验过的 Ubuntu 26.04 Server ARM64 底包组装。桌面包表改用 Goldzxcbug 的 Ubuntu 26.04 KDE 配方，固定至 `7b37ff3ef24b33fce71a55f68b4c2fe94f289b06`，保留上游 MIT 许可及署名。Anland KWin/Xwayland、PanVK、clvk 和 MediaCodec 继续使用 MMGA 的构建产物。[Goldzxcbug 配方](https://github.com/Goldzxcbug/Droidspaces-rootfs-Desktop-builder/blob/7b37ff3ef24b33fce71a55f68b4c2fe94f289b06/scripts/desktops/kde.sh) · [源码构建](docs/v2-source-build.md)
+- 新配方安装 Plasma 简体中文、Fcitx5 拼音和 Mozilla APT 版 Firefox，HTML、HTTP 和 HTTPS 默认关联到 Firefox。Firefox 浏览与 VA-API 硬解各自验收。[安装与验收](docs/mmga-v2-rootfs-release.md)
+
 源码快照保留开发记录、版本标识、构建锁、测试夹具和关键性能对照。历史条目中提到的部分实机日志和发布附件由内部项目归档保管。复验请使用仓库中的脚本和[源码构建说明](docs/v2-source-build.md)。
 
 ## 2026-12-02 · 公开源码与刷入文档
@@ -15,7 +21,7 @@
 
 ## v2.0.0 交付验收
 
-Ubuntu 26.04 Server ARM64、Kubuntu Plasma Wayland、Mesa 27 PanVK Kraid、Zink、clvk 和 MediaCodec VA-API 随 v2 rootfs 交付。Android 侧使用单个集成 KernelSU 模块和原版 Anland 5.24。实机资格覆盖 OnePlus Pad OPD2407（天玑 8350、Mali-G615）及记录中的固件组合。其他机型可通过首装报告匹配 GPU、Kbase UAPI、页大小、内核和 Anland 指纹，建立各自的适配与实机资格。GitHub Release · [资产 SHA-256](evidence/opd2407-v2-final-20261202/release-assets/SHA256SUMS) · [安装](docs/mmga-v2-rootfs-release.md) · [能力匹配](docs/mmga-v2-driver-selection.md)
+v2.0.0 用 Ubuntu 26.04 Server ARM64、Kubuntu Plasma Wayland、Mesa 27 PanVK Kraid、Zink、clvk 和 MediaCodec VA-API 完成验收。Android 侧使用单个集成 KernelSU 模块和原版 Anland 5.24。实机结果覆盖 OnePlus Pad OPD2407（天玑 8350、Mali-G615）及记录中的固件组合。[v2.0.0 历史校验值](evidence/opd2407-v2-final-20261202/release-assets/SHA256SUMS) · [能力匹配](docs/mmga-v2-driver-selection.md)
 
 - 最终归档在 OPD2407 完成全新导入、首次 Chrome APT 安装、`MMGA` sudo 和两次 Android 自动启动。默认 DMA-BUF 通过 KWin、Plasma、Dolphin、Xwayland 和 GLX 像素回读。Anland 144 Hz 的实际呈现记录有 126 个精确匹配帧，帧间隔 p50/p95 为 13.980/21.040 ms，入队到呈现为 15.768/19.204 ms。导入与重启 · [运行时验收](evidence/opd2407-v2-final-20261202/release-runtime)
 - 最终归档的默认 DMA-BUF 会话持续并发 609.816 秒，Zink 和 Vulkan 分别提交 168,777 与 86,604 次缓冲区。624 秒内的 13 张无输入截图均显示桌面。Android boot、Droidspaces 容器 PID 和 KWin PID 保持一致，GPU 故障监测零命中。并发、像素和会话证据
@@ -80,7 +86,7 @@ Ubuntu 26.04 Server ARM64、Kubuntu Plasma Wayland、Mesa 27 PanVK Kraid、Zink�
 - Mesa 27 已构建 NC DMA-BUF mutex 对比版。单独替换 Vulkan ICD，提交仅在设备首次登记需要清理的 DMA-BUF 之前跳过 mutex。后续提交沿用现有缓存维护路径。[构建与产物校验值](docs/panvk-v2-source-qualification.md#non-coherent-dma-buf-submit-experiment)
 - OPD2407 的 NC DMA-BUF mutex 对比完成六轮，18 个进程的回读一致。实验版相对同源基线的提交耗时比中位数为 0.997×，墙钟比为 0.959×，两者逐轮范围均跨 1。当前离屏负载未显示稳定的提交收益，发行候选沿用基线。[逐轮数据与归因](evidence/opd2407-vulkan-ab-v2-20261201/README.md#kbase-dma-buf-提交锁)
 - 同一启动器和 ICD 的六轮计算中，宿主 PID 对新 PID namespace 的墙钟耗时比中位为 0.929×，两轮短测方向相反。隔离试验没有复现此前宿主启动器对直接 Droidspaces 启动路径的 1.214× 中位数。[同启动器复测](evidence/opd2407-vulkan-ab-v2-20261201/README.md#同启动器-pid-namespace-对照)
-- Ubuntu 26.04 ARM64 官方 Server Cloud 底包和 Kubuntu 配方已进入开发分支。真实 Ubuntu APT ARM64 索引上的依赖解析通过，得到 `kubuntu-desktop` 和 KWin 6.6.7。`check-chrome` 验证 Google 签名和 Chrome 的 ARM64 APT 索引。公开归档由 `mmga-install-chrome.service` 在首次联网启动时直接从 Google APT 安装 Chrome，并使用预设的 HTTP、HTTPS 和 HTML 默认关联。`--release-local` 供本地预装验收，公开归档遵循 Google 的软件分发条款。[构建入口](scripts/build-v2-ubuntu-rootfs.sh) · [Google Chrome 条款](https://www.google.com/chrome/terms/) · [Google 服务条款](https://policies.google.com/terms)
+- v2.0.0 的 Ubuntu ARM64 APT 依赖解析包含 `kubuntu-desktop` 和 KWin 6.6.7。该版的 `check-chrome` 验证 Google 签名和 Chrome 的 ARM64 APT 索引，`mmga-install-chrome.service` 在首次联网启动时从 Google APT 安装 Chrome。旧构建入口中的 `--release-local` 可在本地预装 Chrome。[v2.0.0 构建入口](https://github.com/shark-wan/MakeMaliGreatAgain-v2/blob/v2.0.0/scripts/build-v2-ubuntu-rootfs.sh)
 - Anland KWin `6.6.7` 和 Xwayland `24.1.10` 的 Ubuntu ARM64 构建 `46668951762` 成功，下载后核对了全部五个软件包的 SHA-256。构建来源与校验值
 - `scripts/test-mmga-v2.sh` 验证 Android、Droidspaces host 网络、Ubuntu 桌面、PanVK/Zink、clvk 枚举，以及 MediaCodec AVC 硬编硬解回读。USB 模式已通过平板宿主检查，并在现有 Debian 13 容器正确拒绝继续。完整运行时待 v2 归档导入，长跑和编解码矩阵单独验收。[验收入口](scripts/test-mmga-v2.sh)
 - 原生 Android NDK ByteBuffer 探针在 OPD2407 验证了 128×128 HEVC Main 10 P010。30 帧、PTS 和逐位像素均与软件参考一致。后续配套候选增加显式启用的 P010 下载回读，默认视频桥接为 8-bit NV12。NDK 实机证据 · P010 私有候选

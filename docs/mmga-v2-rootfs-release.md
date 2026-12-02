@@ -1,19 +1,17 @@
-# MMGA v2 Ubuntu 26.04 ARM64 rootfs delivery
+# Install the MMGA v2 Ubuntu 26.04 ARM64 rootfs
 
-Run the [Ubuntu rootfs builder](../scripts/build-v2-ubuntu-rootfs.sh) in
-`--release` mode for the release archive. It produces
-`mmga-ubuntu2604-kde-arm64.tar.gz` and `SHA256SUMS` in its output directory.
-The release image installs Google Chrome from the configured APT repository
-after its first online boot. The `--release-local` image is for local
-validation with Chrome already installed.
+The original `mmga-ubuntu2604-kde-arm64.tar.gz` was withdrawn from the v2.0.0
+release. Build the current candidate locally with the `--release` option. It
+produces `mmga-ubuntu2604-gold-kde-arm64.tar.gz` and a `SHA256SUMS` file. The
+candidate uses the Goldzxcbug KDE package list and includes Simplified Chinese
+Plasma, Fcitx5 Pinyin and Mozilla APT Firefox.
+[Source and build instructions](v2-source-build.md)
 
 ## Prepare OPD2407
 
 Use the qualified OPD2407 firmware with Droidspaces 7.2.0 and Anland 5.24.
-Download `mmga-opd2407-kernelsu-v2.0.0.zip` and `SHA256SUMS` from the
-[v2.0.0 Release](https://github.com/shark-wan/MakeMaliGreatAgain-v2/releases/tag/v2.0.0)
-or build it locally. Verify the archive against the corresponding checksum manifest.
-For an existing installation, use KernelSU Manager to remove any
+Obtain `mmga-opd2407-kernelsu-v2.0.0.zip` and verify it against the release
+manifest. For an existing installation, use KernelSU Manager to remove any
 previous MMGA modules. Install the one v2 ZIP and reboot to activate it.
 It registers as `mmga_v2` and runs the Android capability probe, OPD2407
 Kbase adapter, Anland JNI overlay and MediaCodec service. Keep the original
@@ -28,41 +26,39 @@ On a host with root ADB at `127.0.0.1:5555`, the helper uses that endpoint by
 default. Pass `--serial` for a USB-attached host.
 [Android storage setup](mmga-v2-android-storage.md)
 
-## Verify the build outputs
+## Download and verify the import file
 
-Follow the [source build instructions](v2-source-build.md) to generate the
-rootfs and, if needed, the integrated KernelSU ZIP. Run each checksum command
-in the output directory for its respective build. The downloaded ZIP is
-listed in the Release's shared `SHA256SUMS` manifest.
+Download the OPD2407 module from v2.0.0. Set `output_dir` to the output directory
+of your local rootfs build. Verify each file against its own manifest before
+copying it to Android storage.
 
 ```bash
 set -euo pipefail
-(cd "$rootfs_output" && sha256sum --check --strict SHA256SUMS)
-(cd "$kernelsu_output" && sha256sum --check --strict mmga-opd2407-kernelsu-v2.0.0.zip.sha256)
+download=$(mktemp -d)
+gh release download v2.0.0 --repo shark-wan/MakeMaliGreatAgain-v2 \
+    --dir "$download" --pattern mmga-opd2407-kernelsu-v2.0.0.zip \
+    --pattern SHA256SUMS
+(cd "$download" && sha256sum --check --strict --ignore-missing SHA256SUMS)
+(cd "$output_dir" && sha256sum --check --strict SHA256SUMS)
 ```
-
-## Import the verified archive
 
 In Droidspaces, create a container named `mmga-v2` and select the verified `.tar.gz` from
 Android storage. The archive begins with `container.config` so the app can
 prefill the v2 settings. Review host networking, IPv6 enabled, DNS `8.8.8.8`,
 Android storage, hardware access, Anland, full privileges, and boot autostart
-in the import wizard. Select a 16 GiB or larger sparse ext4 image in the storage
-step. Current builds prefill 16 GiB. For the `v2.0.0` archive, enter the size
-manually because Droidspaces 7.2.0 offers 8 GiB when the preset omits it. A sparse
-image uses host storage as its ext4 blocks are written. The default desktop
-account is `MMGA` with password `123`. Change it with `passwd` after the initial
-sign-in. On the first online boot, wait for
-`systemctl status mmga-install-chrome.service` to report
-`active (exited)`, then use the
-[v2 acceptance script](../scripts/test-mmga-v2.sh) against the new container.
-If Android restarts during Chrome unpack, the service checks the dpkg state on
-its next start. It recovers an interrupted Chrome ARM64 install from the
-signed Google APT repository. If another package has unfinished dpkg changes,
-the service reports the package in `journalctl -b -u mmga-install-chrome.service`.
+in the import wizard. The current preset selects a 16 GiB sparse ext4 image.
+Increase it if the container will hold large applications or data. The image
+uses host storage as its ext4 blocks are written. The default desktop account
+is `MMGA` with password `123`. Change it with `passwd` after sign-in.
 [Import preset](../rootfs/ubuntu2604/container.config) ·
 [Droidspaces 7.2.0 import defaults](https://github.com/ravindu644/Droidspaces-OSS/blob/cdadb9eb5d0f86aacffff60776333e6f6b73a30a/Android/app/src/main/java/com/droidspaces/app/util/RootfsConfig.kt#L52-L59) ·
 [Sparse image creation](https://github.com/ravindu644/Droidspaces-OSS/blob/cdadb9eb5d0f86aacffff60776333e6f6b73a30a/Android/app/src/main/java/com/droidspaces/app/util/SparseImageInstaller.kt#L39-L59)
+
+Open Anland and check the Plasma menus, Pinyin input and Firefox. Run the
+[v2 acceptance script](../scripts/test-mmga-v2.sh) for the default browser
+association, graphics, OpenCL and MediaCodec paths. Browser HTTPS playback
+and Firefox RDD hardware decode have separate acceptance tests.
+[Browser acceptance](../clients/browser/vaapi-acceptance.md)
 
 The acceptance report includes the guest filesystem's free bytes. If an existing
 image fails during startup with `ENOSPC`, preserve its image and configuration
@@ -107,20 +103,19 @@ scripts/run-mmga-v2-display-soak.sh mmga-v2 610 build/mmga-v2-display-soak
 ## Compare desktop buffer transport on OPD2407
 
 Run this separately from the client-only soak. Finish desktop work before
-switching arms because each switch restarts the running Plasma service.
-The helper saves the current `/etc/mmga/desktop.env` and appends the selected
-PanVK WSI value. Open Dolphin and Google Chrome from the Plasma application
-menu after each restart. Keep both open for the process environment check.
-The verifier also renders, reads back and swaps two GLX frames through the
+switching arms because each switch restarts Plasma. The helper saves
+`/etc/mmga/desktop.env` and appends the selected PanVK WSI value. Open Dolphin
+from the Plasma menu after each restart. The verifier reads the desktop
+environment and renders, reads back and swaps two GLX frames through the
 session's authenticated Xwayland display.
 
 ```bash
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 apply-shm
-# Launch Dolphin and Chrome from Plasma.
+# Launch Dolphin from Plasma.
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 verify-shm
 scripts/run-mmga-v2-display-soak.sh --wayland-buffer shm mmga-v2 610 build/desktop-shm
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 apply-dmabuf
-# Launch Dolphin and Chrome from Plasma again.
+# Launch Dolphin from Plasma again.
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 verify-dmabuf
 scripts/run-mmga-v2-display-soak.sh --wayland-buffer dmabuf mmga-v2 610 build/desktop-dmabuf
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 restore
@@ -144,19 +139,17 @@ The OPD2407 DMA-BUF candidate sets the session's default only when the active
 soak and pacing commands read this setting from the active desktop KWin
 process. Their reports record both the requested and resolved modes.
 
-With Dolphin and Chrome open from Plasma, run the release-default check before
-applying a temporary override.
+With Dolphin open from Plasma, run the release-default check before applying
+a temporary override.
 
 ```bash
 scripts/mmga-v2-desktop-buffer-ab.sh mmga-v2 verify-default
 ```
 
 The check reads the active adapter, verifies `PANVK_KBASE_DRI3=1` in KWin,
-Plasma, Xwayland and Dolphin, and runs the GLX pixel readback. It also records
-Chrome browser and GPU process inheritance when those processes are visible.
+Plasma, Xwayland and Dolphin, and runs the GLX pixel readback.
 
 The Droidspaces Plasma session uses a private D-Bus daemon. The rootfs puts a
 local OBEX activation entry ahead of Ubuntu's entry so BlueDevil can use OBEX
 without the PBAP and IrMC server plugins that require Evolution's address-book
-registry. OPP and FTP retain their normal plugins and Kubuntu's Bluetooth
-packages stay installed.
+registry. OPP and FTP retain their normal plugins.
