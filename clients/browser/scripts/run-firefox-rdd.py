@@ -159,6 +159,10 @@ def main() -> int:
     parser.add_argument("--desktop-user", default="mmga",
                         help="run as this non-root desktop user")
     parser.add_argument("--performance", action="store_true")
+    parser.add_argument("--stock-apt", action="store_true",
+                        help="record upstream FFmpeg/RDD logs without MMGA timing markers")
+    parser.add_argument("--default-video-settings", action="store_true",
+                        help="exercise the default rendering and decoder preferences")
     parser.add_argument("--fixture", type=Path, default=Path(__file__).with_name("avc.mp4"),
                         help="play this local AVC MP4")
     parser.add_argument("--seek-to", type=float, action="append", default=[],
@@ -184,10 +188,11 @@ def main() -> int:
         parser.error("unexpected video character device in the isolated /dev")
     if not stat.S_ISCHR(Path("/dev/mali0").stat().st_mode):
         parser.error("isolated /dev/mali0 must be a character device")
-    if os.environ.get("TERMUX_VA_SOCKET") != expected_socket:
-        parser.error("the broker requires the exact isolated VA socket path")
-    if not stat.S_ISSOCK(Path(expected_socket).stat().st_mode):
-        parser.error("the isolated VA control socket is absent")
+    if not args.default_video_settings:
+        if os.environ.get("TERMUX_VA_SOCKET") != expected_socket:
+            parser.error("the broker requires the exact isolated VA socket path")
+        if not stat.S_ISSOCK(Path(expected_socket).stat().st_mode):
+            parser.error("the isolated VA control socket is absent")
     results = {
         "sandbox": "default",
         "mode": "performance" if args.performance else "diagnostic",
@@ -209,6 +214,10 @@ def main() -> int:
         picker.bind(("127.0.0.1", 0))
         marionette_port = picker.getsockname()[1]
     settings = {**PREFERENCES, "marionette.port": marionette_port}
+    if args.default_video_settings:
+        settings = {key: value for key, value in settings.items()
+                    if not key.startswith(("gfx.", "media.ffmpeg.", "media.hardware-video.",
+                                           "media.sanity-test."))}
     (profile / "user.js").write_text("".join(
         f"user_pref({json.dumps(key)}, {json.dumps(value)});\n"
         for key, value in settings.items()
@@ -221,7 +230,9 @@ def main() -> int:
     }
     if args.performance:
         env["MOZ_LOG"] = "timestamp,FFmpegVideo:4"
-        if args.vaapi_timing or args.vaapi_queue_depth == 2:
+        if args.stock_apt:
+            env["MOZ_LOG"] = "sync,timestamp,FFmpegVideo:5,PlatformDecoderModule:5"
+        elif args.vaapi_timing or args.vaapi_queue_depth == 2:
             # RDD QuickExit can leave buffered log records unwritten.
             env["MOZ_LOG"] += ",sync"
         if args.vaapi_timing:

@@ -20,14 +20,20 @@ from urllib.parse import urlsplit
 avc = import_module("run-browser-avc")
 rdd = import_module("run-firefox-rdd")
 
-PAGE_STATE = """return (() => ({
+PAGE_STATE = """
+const [selector, expected] = arguments;
+return {
   origin: location.origin,
+  content_language: navigator.language,
   secure: window.isSecureContext,
   complete: document.readyState === 'complete',
   visible: document.visibilityState === 'visible',
-  rendered_text: [...document.querySelectorAll('body :is(h1,h2,p,main)')].some(element =>
-    element.getClientRects().length && element.innerText.trim().length),
-}))();"""
+  rendered_text: [...document.querySelectorAll(selector)].some(element =>
+    element.getClientRects().length &&
+    element.innerText.trim().length &&
+    (!expected || element.innerText.toLowerCase().includes(expected.toLowerCase()))),
+};
+"""
 
 
 def main() -> int:
@@ -35,15 +41,23 @@ def main() -> int:
     parser.add_argument("binary", type=Path)
     parser.add_argument("url")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--desktop-user", default="mmga")
+    parser.add_argument("--allowed-host", action="append", default=[],
+                        help="also accept this HTTPS redirect hostname")
+    parser.add_argument("--results-selector", default="body :is(h1,h2,p,main)",
+                        help="CSS selector for the region that must render visible text")
+    parser.add_argument("--expected-text", default="",
+                        help="expected substring within the rendered text")
     args = parser.parse_args()
     url = urlsplit(args.url)
     if url.scheme != "https" or not url.hostname or url.username or url.password:
         parser.error("expected an HTTPS URL without credentials")
-    desktop_uid = pwd.getpwnam("mmga").pw_uid
+    desktop_uid = pwd.getpwnam(args.desktop_user).pw_uid
     if not desktop_uid or os.getuid() != desktop_uid:
-        parser.error("expected the non-root mmga desktop account")
-    if any(path.name.startswith("video") for path in Path("/dev").rglob("*")):
-        parser.error("expected an isolated /dev without V4L2 devices")
+        parser.error(f"expected the non-root {args.desktop_user} desktop account")
+    if any(path.name.startswith("video") and path.is_char_device()
+           for path in Path("/dev").rglob("*")):
+        parser.error("unexpected video character device in the isolated /dev")
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     display = runtime / os.environ["WAYLAND_DISPLAY"]
     if not stat.S_ISSOCK(display.stat().st_mode):
@@ -52,12 +66,15 @@ def main() -> int:
     with socket.socket() as picker:
         picker.bind(("127.0.0.1", 0))
         marionette_port = picker.getsockname()[1]
-    settings = rdd.PREFERENCES | {
+    settings = {
+        "browser.shell.checkDefaultBrowser": False,
+        "browser.startup.page": 0,
+        "datareporting.policy.dataSubmissionEnabled": False,
         "marionette.port": marionette_port,
         "media.hardware-video-decoding.enabled": False,
         "media.hardware-video-decoding.force-enabled": False,
-        "network.proxy.type": 0,
-        "network.trr.mode": 5,
+        "media.sanity-test.disabled": True,
+        "toolkit.telemetry.enabled": False,
     }
     result = {"uid": os.getuid(), "wayland": True, "https": False}
     with tempfile.TemporaryDirectory(prefix="https-profile.", dir=args.output.parent) as directory:
@@ -79,22 +96,37 @@ def main() -> int:
                             "capabilities": {"alwaysMatch": {"acceptInsecureCerts": False}},
                         })
                         rdd.marionette_request(conn, 2, "WebDriver:Navigate", {"url": args.url})
-                        state = rdd.marionette_request(conn, 3, "WebDriver:ExecuteScript", {
-                            "script": PAGE_STATE, "args": [],
-                        })["value"]
+                        ready_deadline = time.monotonic() + 6
+                        request = 3
+                        while True:
+                            state = rdd.marionette_request(conn, request, "WebDriver:ExecuteScript", {
+                                "script": PAGE_STATE, "args": [args.results_selector, args.expected_text],
+                            })["value"]
+                            request += 1
+                            if (state["complete"] and state["rendered_text"]) or time.monotonic() >= ready_deadline:
+                                break
+                            time.sleep(0.25)
                         final_origin = urlsplit(state["origin"])
                         page_checks = ("secure", "complete", "visible", "rendered_text")
                         result.update({name: bool(state[name]) for name in page_checks})
+                        result["origin"] = state["origin"]
+                        result["content_language"] = state["content_language"]
                         result["same_https_origin"] = (
                             final_origin.scheme == "https" and final_origin.hostname == url.hostname
                             and (final_origin.port or 443) == (url.port or 443)
                         )
-                        result["https"] = all(result[name] for name in (*page_checks, "same_https_origin"))
+                        result["expected_https_origin"] = result["same_https_origin"] or (
+                            final_origin.scheme == "https" and final_origin.hostname in args.allowed_host
+                            and (final_origin.port or 443) == (url.port or 443)
+                        )
+                        result["https"] = all(
+                            result[name] for name in (*page_checks, "expected_https_origin")
+                        )
                         time.sleep(0.25)
-                        rdd.marionette_request(conn, 4, "Marionette:Quit", {})
+                        rdd.marionette_request(conn, request, "Marionette:Quit", {})
                         process.wait(timeout=6)
                 except (OSError, RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as error:
-                    result["error"] = type(error).__name__
+                    result["error"] = f"{type(error).__name__}: {error}"
                 finally:
                     if process.poll() is None:
                         process.terminate()
