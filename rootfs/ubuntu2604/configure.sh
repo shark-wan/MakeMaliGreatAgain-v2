@@ -30,13 +30,12 @@ mapfile -t unwanted < <(unwanted_packages)
 if (( ${#unwanted[@]} )); then
     apt-get purge -y "${unwanted[@]}"
 fi
-apt-get install -y kubuntu-desktop
-apt-get install -y adb clinfo ffmpeg libvulkan1 mesa-utils mpv ocl-icd-libopencl1 sudo vainfo vulkan-tools
-
-case $mode in
-    --release) systemctl --root=/ enable mmga-install-chrome.service ;;
-    --release-local) /usr/local/sbin/mmga-install-chrome ;;
-esac
+/tmp/mmga-build/install-gold-kde
+apt-get install -y --no-install-recommends \
+    adb ca-certificates clinfo curl ffmpeg glmark2-wayland libvulkan1 mesa-utils mpv \
+    ocl-icd-libopencl1 sudo vainfo vulkan-tools x11-utils
+apt-get install -y --no-install-recommends firefox firefox-l10n-zh-cn
+update-alternatives --set x-www-browser /usr/bin/firefox
 
 if [[ $mode != --developer-base ]]; then
     apt-get install -y /tmp/mmga-build/debs/*.deb
@@ -80,6 +79,7 @@ if [[ $reuse_base == 0 ]]; then
 fi
 [[ $(id -u MMGA) == 9000 && $(id -gn MMGA) == MMGA && $(id -g MMGA) == 9000 ]]
 usermod -aG sudo,video,render,audio MMGA
+/tmp/mmga-build/configure-desktop /tmp/mmga-build/kde-defaults
 for binding in droidspaces-gpu:786 android-media-rw:1023; do
     if ! getent group "${binding#*:}" >/dev/null; then
         groupadd --system -g "${binding#*:}" "${binding%:*}"
@@ -89,8 +89,10 @@ for binding in droidspaces-gpu:786 android-media-rw:1023; do
 done
 id -Gn MMGA | tr ' ' '\n' | grep -Fx sudo
 install -d -m 0755 /mnt/mmga-share
-assert_installed kubuntu-desktop
+assert_installed kde-plasma-desktop
 assert_installed sudo
+assert_installed firefox
+test -x /usr/lib/firefox/firefox
 [[ -z $(unwanted_packages) ]]
 [[ -z $(dpkg --audit) ]]
 apt-get check
@@ -98,7 +100,6 @@ apt-get check
 # The guest shares Android's network namespace. Anland supplies the display.
 printf '# Droidspaces supplies the container mounts.\n' >/etc/fstab
 systemctl --root=/ set-default multi-user.target
-systemctl --root=/ disable sddm.service
 systemctl --root=/ mask --force \
     display-manager.service sddm.service NetworkManager.service NetworkManager-dispatcher.service \
     systemd-networkd.service systemd-networkd.socket systemd-resolved.service \

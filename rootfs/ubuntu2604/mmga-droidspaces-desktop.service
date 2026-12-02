@@ -10,6 +10,7 @@ Type=exec
 RuntimeDirectory=mmga-droidspaces-desktop
 RuntimeDirectoryMode=0755
 PrivateMounts=yes
+EnvironmentFile=-/etc/locale.conf
 EnvironmentFile=-/etc/mmga/desktop.env
 # Keep the implicit device selector from querying KWin's unfinished Wayland socket.
 Environment=VK_LOADER_LAYERS_DISABLE=VK_LAYER_MESA_device_select

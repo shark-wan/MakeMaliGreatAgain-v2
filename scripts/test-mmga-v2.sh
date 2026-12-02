@@ -141,47 +141,6 @@ run_guest() {
 }
 
 if [[ $mode == release ]]; then
-    run_guest root 200s chrome-readiness.txt <<'GUEST'
-set -euo pipefail
-export LC_ALL=C
-unit=mmga-install-chrome.service
-deadline=$((SECONDS + 180))
-last=
-chrome_ready() {
-    [[ $(dpkg-query -W -f='${db:Status-Status}/${Architecture}' google-chrome-stable 2>/dev/null) == installed/arm64 &&
-       -r /usr/share/applications/google-chrome.desktop &&
-       $(readlink /etc/alternatives/x-www-browser) == /usr/bin/google-chrome-stable ]]
-}
-while :; do
-    if chrome_ready; then
-        printf 'CHROME_READINESS=ready\n'
-        break
-    fi
-    if ! state=$(timeout 5s systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result); then
-        printf 'CHROME_READINESS=failed. Could not query %s with systemd.\n' "$unit" >&2
-        exit 1
-    fi
-    if [[ $state != "$last" ]]; then
-        printf '%s\n' "$state"
-        last=$state
-    fi
-    if grep -Eq '^(LoadState=(not-found|masked|error|bad-setting)|ActiveState=(failed|active)|SubState=auto-restart)$' <<<"$state"; then
-        if chrome_ready; then
-            printf 'CHROME_READINESS=ready\n'
-            break
-        fi
-        printf 'CHROME_READINESS=failed. Chrome ARM64 or its default association is missing. Inspect journalctl -u %s -b and confirm Google APT is reachable.\n' "$unit" >&2
-        exit 1
-    fi
-    if (( SECONDS >= deadline )); then
-        printf 'CHROME_READINESS=timeout. First-boot Chrome setup did not finish within 180 s. Inspect systemctl status %s and journalctl -u %s -b, then rerun after setup completes.\n' "$unit" "$unit" >&2
-        exit 1
-    fi
-    sleep 3
-done
-GUEST
-    printf '%s\n' 'Chrome ARM64 is installed and selected as the default browser.'
-
     if ! timeout -k 2s 42s "${adb[@]}" "$root_sh" >"$out/anland-readiness.txt" 2>&1 <<'ANDROID'
 set -eu
 attempts=12
@@ -226,14 +185,23 @@ grep -E '^Components:.*\buniverse\b' /etc/apt/sources.list.d/ubuntu.sources
 id -Gn MMGA | tr ' ' '\n' | grep -Fx sudo
 sudo -l -U MMGA
 test "$(getent passwd MMGA | cut -d: -f6)" = /home/MMGA
-for package in kubuntu-desktop kwin-wayland mmga-mesa-wayland mmga-clvk mmga-vaapi mmga-v2-runtime-checks; do
+for package in kde-plasma-desktop kwin-wayland mmga-mesa-wayland mmga-clvk mmga-vaapi mmga-v2-runtime-checks \
+    konsole fonts-noto-cjk fcitx5-chinese-addons firefox-l10n-zh-cn; do
     status=$(dpkg-query -W -f='${db:Status-Status}\t${Version}\n' "$package")
     [[ $status == installed$'\t'* ]]
 done
+test "$(dpkg-query -W -f='${db:Status-Status}/${Architecture}' firefox)" = installed/arm64
+test -x /usr/lib/firefox/firefox
+test "$(readlink -f /etc/alternatives/x-www-browser)" = "$(readlink -f /usr/bin/firefox)"
+test "$(LANG=zh_CN.UTF-8 locale charmap)" = UTF-8
+locale -a | awk '/^en_US\.utf8$/ { en=1 } /^zh_CN\.utf8$/ { zh=1 } END { exit !(en && zh) }'
+grep -Fx LANG=zh_CN.UTF-8 /etc/locale.conf
+test "$(getent passwd MMGA | cut -d: -f7)" = /bin/bash
+test "$(runuser -u MMGA -- kreadconfig6 --file kwalletrc --group Wallet --key Enabled --default true)" = false
 mesa_version=$(dpkg-query -W -f='${Version}' mmga-mesa-wayland)
 [[ $mesa_version =~ ^27\. && ( $2 == unspecified || $mesa_version == "$2" ) ]]
 dpkg-query -W -f='${Package}\t${db:Status-Status}\n' | awk -F '\t' '
-    $2 == "installed" && $1 ~ /^(snapd($|-)|snap-confine|ubuntu-core-launcher|plasma-discover-backend-snap|fwupd-snap|gnome-shell($|-)|gnome-session($|-)|gnome-control-center($|-)|gnome-initial-setup|gdm3|ubuntu-session|vanilla-gnome-desktop|ubuntu-desktop($|-)|gnome-software($|-))/ { print; unexpected=1 }
+    $2 == "installed" && $1 ~ /^(google-chrome($|-)|kubuntu-desktop$|snapd($|-)|snap-confine|ubuntu-core-launcher|plasma-discover-backend-snap|fwupd-snap|gnome-shell($|-)|gnome-session($|-)|gnome-control-center($|-)|gnome-initial-setup|gdm3|ubuntu-session|vanilla-gnome-desktop|ubuntu-desktop($|-)|gnome-software($|-)|xdg-desktop-portal-gnome$)/ { print; unexpected=1 }
     END { exit unexpected }'
 if [[ $1 == developer-runtime ]]; then
     test -S /run/display.sock
@@ -360,7 +328,7 @@ test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 test "$(id -un)" = MMGA
 if [[ $1 == release ]]; then
     for association in x-scheme-handler/http x-scheme-handler/https text/html; do
-        test "$(xdg-mime query default "$association")" = google-chrome.desktop
+        test "$(xdg-mime query default "$association")" = firefox.desktop
     done
 fi
 work=$(mktemp -d)

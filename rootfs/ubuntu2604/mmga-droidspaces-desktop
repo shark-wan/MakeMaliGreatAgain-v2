@@ -4,7 +4,7 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export ANLAND=1 ANLAND_SOCKET="${ANLAND_SOCKET:-/run/display.sock}"
 export ANLAND_DRM_DEVICE="${ANLAND_DRM_DEVICE:-/dev/dri/card0}"
-export HOME=/home/MMGA USER=MMGA LOGNAME=MMGA
+export HOME=/home/MMGA USER=MMGA LOGNAME=MMGA SHELL=/bin/bash
 export XDG_RUNTIME_DIR=/run/mmga-droidspaces-desktop/wayland
 export TERMUX_VA_SOCKET="${TERMUX_VA_SOCKET:-/run/mmga-vaapi/termux-va.sock}"
 export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland KDE_FULL_SESSION=true

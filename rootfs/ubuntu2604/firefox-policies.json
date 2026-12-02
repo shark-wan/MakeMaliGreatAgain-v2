@@ -1,0 +1,10 @@
+{
+  "policies": {
+    "Preferences": {
+      "intl.locale.requested": {
+        "Value": "zh-CN,en-US",
+        "Status": "default"
+      }
+    }
+  }
+}
