@@ -1,0 +1,423 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Anland 5.24 KWin: report fallback, session invalidation and buffer-import
+errors at state transitions, with the failing callsite and original error
+details. Keep HDR render-target initialization errors separately classified.
+Suppress superseded-commit warnings and name ANLAND_SCENE_DROP_INVALIDATED
+for reason 2.
+
+Base: SuperTurtleDev/anland commit 715e8e08c246d0f1808a39c3d2d27e53d9ea8a30
+KWin: Debian 6.3.6-1+deb13u1
+
+diff --git a/src/backends/anland/anland_backend.cpp b/src/backends/anland/anland_backend.cpp
+--- a/src/backends/anland/anland_backend.cpp
++++ b/src/backends/anland/anland_backend.cpp
+@@ -270,7 +270,7 @@
+     // connect_to_deamon() only fetched screen info; the context is still in
+     // fallback with no consumer fds or dmabufs. Enter fallback explicitly so the
+     // reconnect timer starts and discovers the consumer via try_exit_fallback().
+-    enterFallback();
++    enterFallback("initialize: consumer session is not connected yet");
+ 
+     if (SeatInterface *seat = waylandServer()->seat()) {
+         connect(seat, &SeatInterface::selectionChanged, this, [this](AbstractDataSource *) {
+@@ -395,12 +395,17 @@
+     if (anland_de_backend_get_target(m_presentBackend, &target) != 0 ||
+         target.generation != m_sessionGeneration ||
+         target.index >= target.count) {
+-        qCWarning(KWIN_ANLAND) << "no usable render target for this session";
++        if (!m_targetErrorActive) {
++            qCWarning(KWIN_ANLAND) << "no usable render target; source"
++                                   << "AnlandBackend::presentFrame: session target lookup or validation";
++            m_targetErrorActive = true;
++        }
+         if (fenceFd >= 0) {
+             close(fenceFd);
+         }
+         return false;
+     }
++    m_targetErrorActive = false;
+     state.buffer_id = static_cast<uint64_t>(target.index) + 1;
+     state.destination.width = out.width;
+     state.destination.height = out.height;
+@@ -437,8 +442,9 @@
+ {
+     // A ready consumer without imported buffers cannot ever begin a frame.
+     // Drop its session so the reconnect timer can retry the import.
+-    anland_de_backend_drop_session(m_presentBackend);
+-    enterFallback();
++    constexpr char source[] = "AnlandEglBackend::addOutput: AnlandEglLayer::importBuffers returned false";
++    invalidateSession(source);
++    enterFallback(source);
+ }
+ 
+ void AnlandBackend::dispatchSceneEvents()
+@@ -465,7 +471,11 @@
+             }
+             break;
+         case ANLAND_SCENE_EVENT_COMMIT_DROPPED:
+-            qCWarning(KWIN_ANLAND) << "frame commit dropped, reason" << int(events[i].u.dropped.reason);
++            if (events[i].u.dropped.reason == ANLAND_SCENE_DROP_INVALIDATED) {
++                qCWarning(KWIN_ANLAND) << "frame commit dropped, reason"
++                                       << int(events[i].u.dropped.reason)
++                                       << "ANLAND_SCENE_DROP_INVALIDATED";
++            }
+             if (!m_outputs.isEmpty()) {
+                 m_outputs[0]->onFrameDropped();
+             }
+@@ -495,7 +505,7 @@
+             if (events[i].u.target_ready.index >= events[i].u.target_ready.count) {
+                 qCWarning(KWIN_ANLAND) << "invalid render target index"
+                                        << events[i].u.target_ready.index;
+-                enterFallback();
++                enterFallback("dispatchSceneEvents: RENDER_TARGET_READY index is out of range");
+                 break;
+             }
+             m_currentBuffer = int(events[i].u.target_ready.index);
+@@ -592,8 +602,9 @@
+         if (result < 0) {
+             releaseTabletTools();
+             qCWarning(KWIN_ANLAND) << "invalid native tablet event, dropping consumer session";
+-            anland_de_backend_drop_session(m_presentBackend);
+-            enterFallback();
++            constexpr char source[] = "processInputEvent: anland_tablet_feed rejected native tablet data";
++            invalidateSession(source);
++            enterFallback(source);
+         } else if (result == 1) {
+             const QPointF position = m_outputs.isEmpty()
+                 ? QPointF(sample.x, sample.y)
+@@ -609,8 +620,9 @@
+             // Reject before allocating or narrowing to QByteArray's length type.
+             // The unread payload belongs to this session; never parse it as input.
+             qCWarning(KWIN_ANLAND) << "oversized input payload, dropping session:" << size;
+-            anland_de_backend_drop_session(m_presentBackend);
+-            enterFallback();
++            constexpr char source[] = "processInputEvent: clipboard/text-input payload exceeds maximum";
++            invalidateSession(source);
++            enterFallback(source);
+             return;
+         }
+     }
+@@ -708,8 +720,9 @@
+         }
+         if (fdnum > kMaxFds) {
+             qCWarning(KWIN_ANLAND) << "oversized resource response, dropping session:" << fdnum;
+-            anland_de_backend_drop_session(m_presentBackend);
+-            enterFallback();
++            constexpr char source[] = "processInputEvent: resource fd count exceeds kMaxFds";
++            invalidateSession(source);
++            enterFallback(source);
+             break;
+         }
+         int fds[kMaxFds];
+@@ -723,8 +736,9 @@
+                 anland_camera_clear();
+             }
+             qCWarning(KWIN_ANLAND) << "resource fd count mismatch, dropping session";
+-            anland_de_backend_drop_session(m_presentBackend);
+-            enterFallback();
++            constexpr char source[] = "processInputEvent: anland_device_read_fds failed or returned a short count";
++            invalidateSession(source);
++            enterFallback(source);
+             break;
+         }
+         if (ev.type == ANLAND_DEVICE_IN_RESOURCE && service == ANLAND_DEVICE_SERVICE_CAMERA && got >= 2) {
+@@ -761,7 +775,7 @@
+         // The session proved unusable (corrupt buffer selection): the shared layer
+         // already dropped it, so stop rendering until the reconnect timer brings a
+         // fresh session up and the buffers are re-imported.
+-        enterFallback();
++        enterFallback("onBufferReady: anland_de_backend_pump rejected the consumer acknowledgement");
+         return;
+     }
+     dispatchSceneEvents();
+@@ -769,15 +783,39 @@
+ 
+ void AnlandBackend::fallbackTrampoline(void *data)
+ {
+-    static_cast<AnlandBackend *>(data)->enterFallback();
++    static_cast<AnlandBackend *>(data)->enterFallback("display_producer fallback callback");
++}
++
++void AnlandBackend::logSessionInvalidation(uint64_t previousGeneration, const char *source)
++{
++    if (!m_scene) {
++        return;
++    }
++    const uint64_t generation = anland_scene_generation(m_scene);
++    if (generation == previousGeneration || generation == m_lastLoggedInvalidationGeneration) {
++        return;
++    }
++    qCWarning(KWIN_ANLAND) << "Anland session invalidated; source" << source
++                           << "generation" << previousGeneration << "->" << generation;
++    m_lastLoggedInvalidationGeneration = generation;
++}
++
++void AnlandBackend::invalidateSession(const char *source)
++{
++    const uint64_t previousGeneration = m_scene ? anland_scene_generation(m_scene) : 0;
++    anland_de_backend_drop_session(m_presentBackend);
++    logSessionInvalidation(previousGeneration, source);
+ }
+ 
+-void AnlandBackend::enterFallback()
++void AnlandBackend::enterFallback(const char *source)
+ {
+     if (m_inFallback) {
+         return;
+     }
+-    qCWarning(KWIN_ANLAND) << "consumer disconnected, entering fallback";
++    if (m_sessionGeneration != 0) {
++        logSessionInvalidation(m_sessionGeneration, source);
++    }
++    qCWarning(KWIN_ANLAND) << "entering consumer fallback; source" << source;
+ 
+     if (m_inputDevice) {
+         m_inputDevice->touchCancel();
+@@ -850,21 +888,24 @@
+     // device/scene/layer objects. Reopen the device in place so every owner keeps
+     // the same stable identity and callbacks remain registered.
+     if (m_scene && !anland_device_is_daemon_alive(m_device)) {
+-        qCWarning(KWIN_ANLAND) << "display daemon lost; reopening transport";
+-
+         teardownNotifiers();
+         if (AnlandEglLayer *layer = m_outputs[0]->eglLayer()) {
+             layer->releaseBuffers();
+         }
+         anland_audio_set_fd(-1);
+         anland_camera_clear();
+-        anland_de_backend_drop_session(m_presentBackend);
++        invalidateSession("onReconnectTimer: daemon transport is no longer alive");
+ 
+         if (anland_de_backend_reopen(m_presentBackend,
+                                       m_socketPath.toLocal8Bit().constData()) != 0) {
+-            qCWarning(KWIN_ANLAND) << "failed to reopen anland transport; will retry";
++            if (!m_reopenFailureLogged) {
++                qCWarning(KWIN_ANLAND) << "Anland transport reopen failed; source"
++                                       << "onReconnectTimer: anland_de_backend_reopen";
++                m_reopenFailureLogged = true;
++            }
+             return;
+         }
++        m_reopenFailureLogged = false;
+         qCInfo(KWIN_ANLAND) << "transport reopened at"
+                             << QString::fromLocal8Bit(anland_device_socket_path(m_device));
+     }
+@@ -887,8 +928,7 @@
+     // and has no later path that retries the import.
+     AnlandEglLayer *layer = m_outputs[0]->eglLayer();
+     if (layer && !layer->importBuffers(anland_device_fb_count(m_device))) {
+-        qCWarning(KWIN_ANLAND) << "failed to import consumer buffers; retrying session";
+-        anland_de_backend_drop_session(m_presentBackend);
++        invalidateSession("onReconnectTimer: AnlandEglLayer::importBuffers returned false");
+         return;
+     }
+ 
+diff --git a/src/backends/anland/anland_backend.h b/src/backends/anland/anland_backend.h
+--- a/src/backends/anland/anland_backend.h
++++ b/src/backends/anland/anland_backend.h
+@@ -172,7 +172,9 @@
+     QPointF mapInputToLogical(const QPointF &devicePoint) const;
+     QPointF mapInputDeltaToLogical(const QPointF &deviceDelta) const;
+     void onReconnectTimer();
+-    void enterFallback();
++    void invalidateSession(const char *source);
++    void logSessionInvalidation(uint64_t previousGeneration, const char *source);
++    void enterFallback(const char *source);
+ 
+     void onClipboardChanged();
+     void sendClipboardToConsumer(const QByteArray &text);
+@@ -221,6 +223,7 @@
+      * backend has not imported buffers for can be recognised and ignored.
+      */
+     uint64_t m_sessionGeneration = 0;
++    uint64_t m_lastLoggedInvalidationGeneration = 0;
+     int m_currentBuffer = -1;
+     uint32_t m_bufferCount = 0;
+ 
+@@ -241,6 +244,8 @@
+     QTimer *m_reconnectTimer = nullptr;
+ 
+     bool m_inFallback = false;
++    bool m_targetErrorActive = false;
++    bool m_reopenFailureLogged = false;
+     QByteArray m_clipboardText;
+     std::unique_ptr<AbstractDataSource> m_clipboardSource;
+ 
+diff --git a/src/backends/anland/anland_egl_backend.cpp b/src/backends/anland/anland_egl_backend.cpp
+--- a/src/backends/anland/anland_egl_backend.cpp
++++ b/src/backends/anland/anland_egl_backend.cpp
+@@ -118,7 +118,11 @@
+     const GLenum error = glGetError();
+     glBindTexture(GL_TEXTURE_2D, previousTexture);
+     if (!m_hdrTextureId || error != GL_NO_ERROR) {
+-        qCWarning(KWIN_ANLAND) << "HDR rejected: cannot allocate a real RGBA16F scene texture, GL error" << error;
++        if (!m_hdrTargetErrorActive) {
++            qCWarning(KWIN_ANLAND) << "HDR rejected: cannot allocate a real RGBA16F scene texture, GL error"
++                                   << error << "source AnlandEglLayer::createHdrRenderTarget/glTexImage2D";
++            m_hdrTargetErrorActive = true;
++        }
+         return false;
+     }
+     m_hdrTexture = GLTexture::createNonOwningWrapper(m_hdrTextureId, GL_RGBA16F, size);
+@@ -127,23 +131,43 @@
+     m_hdrTexture->setWrapMode(GL_CLAMP_TO_EDGE);
+     m_hdrFbo = std::make_unique<GLFramebuffer>(m_hdrTexture.get());
+     if (!m_hdrFbo->valid() || !anlandFramebufferHasColorPrecision(m_hdrFbo.get(), 16, true)) {
+-        qCWarning(KWIN_ANLAND) << "HDR rejected: RGBA16F scene framebuffer is unavailable";
++        if (!m_hdrTargetErrorActive) {
++            qCWarning(KWIN_ANLAND) << "HDR rejected: RGBA16F scene framebuffer is unavailable"
++                                   << "source AnlandEglLayer::createHdrRenderTarget/framebuffer validation";
++            m_hdrTargetErrorActive = true;
++        }
+         return false;
+     }
+     m_hdrEncoder = std::make_unique<AnlandHdrEncoder>();
+     if (!m_hdrEncoder->init()) {
+-        qCWarning(KWIN_ANLAND) << "HDR rejected: final PQ color conversion shader is unavailable";
++        if (!m_hdrTargetErrorActive) {
++            qCWarning(KWIN_ANLAND) << "HDR rejected: final PQ color conversion shader is unavailable"
++                                   << "source AnlandEglLayer::createHdrRenderTarget/AnlandHdrEncoder::init";
++            m_hdrTargetErrorActive = true;
++        }
+         return false;
+     }
+     m_hdrSceneNeedsFullRepaint = true;
++    m_hdrTargetErrorActive = false;
++    return true;
++}
++
++bool AnlandEglLayer::shouldReportImportFailure()
++{
++    if (m_importErrorActive) {
++        return false;
++    }
++    m_importErrorActive = true;
+     return true;
+ }
+ 
+ bool AnlandEglLayer::importBuffers(int count)
+ {
+     if (!m_device || count <= 0 || count > ANLAND_DEVICE_MAX_BUFS) {
+-        qCWarning(KWIN_ANLAND) << "cannot import anland buffers without a valid device"
+-                                << "count" << count;
++        if (shouldReportImportFailure()) {
++            qCWarning(KWIN_ANLAND) << "cannot import anland buffers without a valid device"
++                                   << "count" << count << "source AnlandEglLayer::importBuffers";
++        }
+         releaseBuffers();
+         return false;
+     }
+@@ -160,15 +184,21 @@
+     for (int i = 0; i < count; i++) {
+         anland_device_fb_t fb;
+         if (anland_device_get_fb(m_device, i, &fb) < 0) {
+-            qCWarning(KWIN_ANLAND) << "failed to get dmabuf info for buffer" << i;
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "failed to get dmabuf info for buffer" << i
++                                       << "source anland_device_get_fb";
++            }
+             releaseBuffers();
+             return false;
+         }
+         const auto mode = anlandConsumerHdrMode(fb.format, m_output->hdrAllowed());
+         if (!mode) {
+-            qCWarning(KWIN_ANLAND) << "consumer output rejected: unsupported HAL pixel format" << fb.format
+-                                   << (fb.format == 43 ? "(HDR is explicitly disabled by ANLAND_HDR; turn off HDR in the Android app or remove the environment restriction)"
+-                                                       : "(supported consumer formats: RGBA8888, RGBX8888, BGRA8888, RGBA_1010102)");
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "consumer output rejected: unsupported HAL pixel format" << fb.format
++                                       << (fb.format == 43 ? "(HDR is explicitly disabled by ANLAND_HDR; turn off HDR in the Android app or remove the environment restriction)"
++                                                           : "(supported consumer formats: RGBA8888, RGBX8888, BGRA8888, RGBA_1010102)")
++                                       << "source anlandConsumerHdrMode";
++            }
+             close(fb.fd);
+             releaseBuffers();
+             return false;
+@@ -176,7 +206,10 @@
+         if (i == 0) {
+             consumerHdr = *mode;
+         } else if (*mode != consumerHdr) {
+-            qCWarning(KWIN_ANLAND) << "consumer output rejected: mixed SDR and HDR buffer formats";
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "consumer output rejected: mixed SDR and HDR buffer formats"
++                                       << "buffer" << i << "source AnlandEglLayer::importBuffers";
++            }
+             close(fb.fd);
+             releaseBuffers();
+             return false;
+@@ -195,8 +228,11 @@
+         }
+         const QSize actual(fb.width, fb.height);
+         if (!actual.isValid() || actual != m_output->modeSize()) {
+-            qCWarning(KWIN_ANLAND) << "dmabuf size disagrees with output mode" << i
+-                                   << actual << m_output->modeSize();
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "dmabuf size disagrees with output mode" << i
++                                       << actual << m_output->modeSize()
++                                       << "source AnlandEglLayer::importBuffers";
++            }
+             close(fb.fd);
+             releaseBuffers();
+             return false;
+@@ -222,19 +258,29 @@
+         std::shared_ptr<GLTexture> texture = m_backend->importDmaBufAsTexture(attrs);
+ #endif
+         if (!texture) {
+-            qCWarning(KWIN_ANLAND) << "failed to import dmabuf" << i << "as texture";
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "failed to import dmabuf" << i << "as texture"
++                                       << "source EglBackend::importDmaBufAsTexture";
++            }
+             releaseBuffers();
+             return false;
+         }
+ 
+         auto fbo = std::make_unique<GLFramebuffer>(texture.get());
+         if (!fbo->valid()) {
+-            qCWarning(KWIN_ANLAND) << "framebuffer for dmabuf" << i << "is not complete";
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "framebuffer for dmabuf" << i << "is not complete"
++                                       << "source GLFramebuffer::valid";
++            }
+             releaseBuffers();
+             return false;
+         }
+         if (consumerHdr && !anlandFramebufferHasColorPrecision(fbo.get(), 10, false)) {
+-            qCWarning(KWIN_ANLAND) << "HDR rejected: imported consumer framebuffer is not at least 10bit RGB";
++            if (shouldReportImportFailure()) {
++                qCWarning(KWIN_ANLAND) << "HDR rejected: imported consumer framebuffer is not at least 10bit RGB"
++                                       << "buffer" << i
++                                       << "source anlandFramebufferHasColorPrecision";
++            }
+             releaseBuffers();
+             return false;
+         }
+@@ -280,6 +326,7 @@
+ #else
+     addRepaint(ANLAND_FULL_REPAINT);
+ #endif
++    m_importErrorActive = false;
+     return true;
+ }
+ 
+diff --git a/src/backends/anland/anland_egl_backend.h b/src/backends/anland/anland_egl_backend.h
+--- a/src/backends/anland/anland_egl_backend.h
++++ b/src/backends/anland/anland_egl_backend.h
+@@ -130,6 +130,7 @@
+     void onOutputColorDescriptionChanged();
+     bool createHdrRenderTarget(const QSize &size, const OutputTransform &transform);
+     bool encodeHdrFrame(const QRegion &deviceDamage);
++    bool shouldReportImportFailure();
+ 
+     AnlandEglBackend *const m_backend;
+     AnlandOutput *m_output;
+@@ -139,6 +140,8 @@
+ 
+     int m_bufCount = 0;
+     int m_currentIndex = 0;
++    bool m_importErrorActive = false;
++    bool m_hdrTargetErrorActive = false;
+     /* Render fence for the frame being composed, or -1. Created in doEndFrame(),
+      * consumed by the backend's commit when it presents. */
+     int m_pendingFence = -1;

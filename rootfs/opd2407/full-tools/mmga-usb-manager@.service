@@ -1,0 +1,12 @@
+[Unit]
+Description=Handle a USB manager operation
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/mmga-usb-manager-backend
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=60
+NoNewPrivileges=yes
+UMask=0022

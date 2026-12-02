@@ -1,0 +1,197 @@
+diff --git a/common/tva_protocol.h b/common/tva_protocol.h
+index 24ecb88..78b9186 100644
+--- a/common/tva_protocol.h
++++ b/common/tva_protocol.h
+@@ -131,14 +131,17 @@ static inline int codec_base_id(int codec)
+  *   0 = inline : frame data is sent over the control socket itself
+  *   1 = SHM    : frame data is written into a memfd slot pool; the socket
+  *                only carries a 24-byte control message naming the slot
++ *   2 = SHM on control: the same slot pool and frame format, with the
++ *                       memfd sent over the existing filesystem socket.
+  *
+  * TVA: upstream calls value 0 "XFER_TCP" because upstream also had a TCP
+  * control transport.  termux-va is Unix-socket-only, so the constant is
+  * renamed XFER_INLINE; the WIRE VALUE 0 IS UNCHANGED and must stay 0.
+  */
+ typedef enum {
+-    XFER_INLINE = 0,
+-    XFER_SHM    = 1
++    XFER_INLINE      = 0,
++    XFER_SHM         = 1,
++    XFER_SHM_CONTROL = 2
+ } XferMode;
+ 
+ /* Handshake status codes (response word 1):
+diff --git a/daemon/termux-va.c b/daemon/termux-va.c
+index 6bd8d2b..f91f3cc 100644
+--- a/daemon/termux-va.c
++++ b/daemon/termux-va.c
+@@ -650,7 +650,8 @@ static ssize_t decoder_input_buffer(Session *s)
+ }
+ 
+ /* Pool setup/teardown are defined later; the handshake path needs them. */
+-static int  shm_prepare(Session *s, int w, int h);
++static int  shm_prepare(Session *s, int w, int h, bool on_control);
++static int  shm_send_fd(Session *s, int fd);
+ static int  shm_handoff(Session *s);
+ static void shm_teardown(Session *s);
+ 
+@@ -766,13 +767,13 @@ static int do_handshake(Session *s)
+     s->h          = (int)h;
+     s->negotiated = 1;
+ 
+-    /* The SHM pool must exist before the response is sent: the response
+-     * carries the abstract socket name.  The daemon picks the name - the
+-     * client cannot know it is connection #N, and guessing would collide. */
++    /* Prepare the pool before announcing it. The control-socket mode needs
++     * no second listener; older clients can still request the abstract one. */
+     XferMode want = XFER_INLINE;
+-    if (xfer == XFER_SHM && !s->encoder) {
+-        if (shm_prepare(s, (int)w, (int)h) == 0) {
+-            want = XFER_SHM;
++    bool on_control = xfer == XFER_SHM_CONTROL;
++    if ((xfer == XFER_SHM || on_control) && !s->encoder) {
++        if (shm_prepare(s, (int)w, (int)h, on_control) == 0) {
++            want = on_control ? XFER_SHM_CONTROL : XFER_SHM;
+         } else {
+             dlog(1, "[%d] SHM pool preparation failed, falling back to inline", s->id);
+         }
+@@ -780,7 +781,9 @@ static int do_handshake(Session *s)
+ 
+     /*
+      * Response: [4B status][4B actual mode][4B name length][name...]
+-     * Inline mode has name length 0 and no following bytes.
++     * Inline mode has name length 0 and no following bytes. SHM on the
++     * control socket also has name length 0, followed by the memfd record
++     * after the endpoint extension.
+      *
+      * v3 extension (client requested version>=3): bit31 of the namelen word
+      * is set as a marker (a real namelen is far below 2^31), followed by
+@@ -810,7 +813,12 @@ static int do_handshake(Session *s)
+     }
+     if (nlen > 0 && send_all(s->fd, s->shm_name, nlen) < 0) goto reply_fail;
+ 
+-    if (want == XFER_SHM) {
++    if (want == XFER_SHM_CONTROL) {
++        if (shm_send_fd(s, s->fd) < 0)
++            goto reply_fail;
++        s->xfer = XFER_SHM;
++        dlog(1, "[%d] SHM memfd sent over control socket", s->id);
++    } else if (want == XFER_SHM) {
+         /* The client has the name; now wait for it to pick up the memfd */
+         if (shm_handoff(s) == 0) {
+             s->xfer = XFER_SHM;
+@@ -1079,11 +1087,11 @@ done:
+ }
+ 
+ /*
+- * Create the shared-memory pool and hand the memfd to the client through an
+- * abstract socket.
++ * Create the shared-memory pool and prepare its memfd for handoff.
+  *
+- * The name is derived from the session (dmd-shm-<pid>-<id>-<rand>); the
+- * client listens on it right after the handshake response.  An abstract
++ * Clients can receive the descriptor on the control socket. For legacy
++ * clients the name is derived from the session (dmd-shm-<pid>-<id>-<rand>); the
++ * client connects to it right after the handshake response. An abstract
+  * socket is used instead of a path-based one because the container and
+  * Termux share the network namespace (abstract sockets belong to the net
+  * namespace and are visible on both sides), while mount namespaces are
+@@ -1092,7 +1100,7 @@ done:
+  *
+  * Returns 0 on success; on failure the caller degrades to inline delivery.
+  */
+-static int shm_prepare(Session *s, int w, int h)
++static int shm_prepare(Session *s, int w, int h, bool on_control)
+ {
+     s->shm_slot  = shm_slot_bytes(w, h);
+     s->shm_total = SHM_CTRL_BYTES + s->shm_slot * SHM_SLOTS;
+@@ -1114,6 +1122,8 @@ static int shm_prepare(Session *s, int w, int h)
+         goto fail;
+     }
+     memset(s->shm_base, 0, SHM_CTRL_BYTES);   /* mark all slots free */
++    if (on_control)
++        return 0;
+ 
+     /* The daemon picks the name and listens: the client cannot know which
+      * connection number it is, and guessing would collide or miss.
+@@ -1152,6 +1162,43 @@ fail:
+     return -1;
+ }
+ 
++static int shm_send_fd(Session *s, int fd)
++{
++    /* SCM_RIGHTS carries the fd; the slot parameters accompany it so the
++     * client can mmap correctly */
++    uint32_t meta[3] = {
++        htonl((uint32_t)SHM_SLOTS),
++        htonl((uint32_t)s->shm_slot),
++        htonl((uint32_t)s->shm_total)
++    };
++    struct iovec io = { meta, sizeof(meta) };
++    union {
++        struct cmsghdr alignment;
++        char bytes[CMSG_SPACE(sizeof(int))];
++    } control;
++    memset(&control, 0, sizeof(control));
++    struct msghdr mh;
++    memset(&mh, 0, sizeof(mh));
++    mh.msg_iov = &io; mh.msg_iovlen = 1;
++    mh.msg_control = control.bytes; mh.msg_controllen = sizeof(control.bytes);
++    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
++    cm->cmsg_level = SOL_SOCKET;
++    cm->cmsg_type  = SCM_RIGHTS;
++    cm->cmsg_len   = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(cm), &s->shm_fd, sizeof(int));
++
++    ssize_t sent;
++    do {
++        sent = sendmsg(fd, &mh, MSG_NOSIGNAL);
++    } while (sent < 0 && errno == EINTR);
++    if (sent <= 0) {
++        dlog(1, "[%d] memfd transfer failed: %s", s->id,
++             sent < 0 ? strerror(errno) : "no data sent");
++        return -1;
++    }
++    return send_all(fd, (const char *)meta + sent, sizeof(meta) - (size_t)sent);
++}
++
+ /*
+  * Wait for the client to connect and hand over the memfd.  Must be called
+  * after the handshake response - the client learns the name from it.
+@@ -1175,32 +1222,10 @@ static int shm_handoff(Session *s)
+         return -1;
+     }
+ 
+-    /* SCM_RIGHTS carries the fd; the slot parameters accompany it so the
+-     * client can mmap correctly */
+-    uint32_t meta[3] = {
+-        htonl((uint32_t)SHM_SLOTS),
+-        htonl((uint32_t)s->shm_slot),
+-        htonl((uint32_t)s->shm_total)
+-    };
+-    struct iovec io = { meta, sizeof(meta) };
+-    char cbuf[CMSG_SPACE(sizeof(int))];
+-    memset(cbuf, 0, sizeof(cbuf));
+-    struct msghdr mh;
+-    memset(&mh, 0, sizeof(mh));
+-    mh.msg_iov = &io; mh.msg_iovlen = 1;
+-    mh.msg_control = cbuf; mh.msg_controllen = sizeof(cbuf);
+-    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+-    cm->cmsg_level = SOL_SOCKET;
+-    cm->cmsg_type  = SCM_RIGHTS;
+-    cm->cmsg_len   = CMSG_LEN(sizeof(int));
+-    memcpy(CMSG_DATA(cm), &s->shm_fd, sizeof(int));
+-
+-    if (sendmsg(cs, &mh, 0) < 0) {
+-        dlog(1, "[%d] memfd transfer failed: %s", s->id, strerror(errno));
+-        close(cs);
+-        return -1;
+-    }
++    int handoff = shm_send_fd(s, cs);
+     close(cs);
++    if (handoff < 0)
++        return -1;
+ 
+     /* handoff complete; the listener is no longer needed */
+     close(s->shm_listen);

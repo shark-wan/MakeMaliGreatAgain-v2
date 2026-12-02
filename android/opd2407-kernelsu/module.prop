@@ -1,0 +1,6 @@
+id=mmga_opd2407_panel
+name=MMGA OPD2407 Droidspaces
+version=v1.3.3
+versionCode=12
+author=MakeMaliGreatAgain
+description=Enables OPD2407 Mali, Anland 5.24 frame delivery, MediaCodec VA-API, the Android share and desktop recovery.

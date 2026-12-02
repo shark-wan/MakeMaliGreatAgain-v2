@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+# The panel's KWin wrapper can bind wayland-0 before KWin has received
+# display geometry from Anland. Test a Wayland round trip before starting
+# the portal, whose KDE backend needs a responsive compositor.
+if [ "${XDG_RUNTIME_DIR:-}" = /run/mmga-droidspaces-desktop/wayland ]; then
+    exec 9>"$XDG_RUNTIME_DIR/mmga-portal-start.lock"
+    # D-Bus may retry activation if the user has not yet opened Anland.
+    flock -n 9 || exit 0
+    until [ -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ] &&
+            timeout -k 1s 1s wayland-info >/dev/null 2>&1; do
+        sleep 1
+    done
+fi
+
+exec /usr/libexec/xdg-desktop-portal

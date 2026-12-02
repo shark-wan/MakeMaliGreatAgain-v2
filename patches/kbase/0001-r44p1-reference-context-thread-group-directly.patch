@@ -1,0 +1,54 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+mali_kbase: keep direct reference to the creating thread group
+
+The stored TGID uses the initial PID namespace. Resolving it through
+find_get_pid() in a nested PID namespace fails context creation. Take
+the existing reference directly from the current task's group leader.
+
+Ported to OnePlusOSS r44p1 from Droidspaces-Mali commit 8fc369499c2a.
+--- a/vendor/mediatek/kernel_modules/gpu/gpu_mali/mali_avalon/mali-r44p1/drivers/gpu/arm/midgard/context/mali_kbase_context.c
++++ b/vendor/mediatek/kernel_modules/gpu/gpu_mali/mali_avalon/mali-r44p1/drivers/gpu/arm/midgard/context/mali_kbase_context.c
+@@ -144,37 +144,11 @@
+ 
+ 	/* Check if this is a Userspace created context */
+ 	if (likely(kctx->filp)) {
+-		struct pid *pid_struct;
+-
+-		rcu_read_lock();
+-		pid_struct = find_get_pid(kctx->tgid);
+-		if (likely(pid_struct)) {
+-			struct task_struct *task = pid_task(pid_struct, PIDTYPE_PID);
+-
+-			if (likely(task)) {
+-				/* Take a reference on the task to avoid slow lookup
+-				 * later on from the page allocation loop.
+-				 */
+-				get_task_struct(task);
+-				kctx->task = task;
+-			} else {
+-				dev_err(kctx->kbdev->dev,
+-					"Failed to get task pointer for %s/%d",
+-					current->comm, current->pid);
+-				err = -ESRCH;
+-			}
+-
+-			put_pid(pid_struct);
+-		} else {
+-			dev_err(kctx->kbdev->dev,
+-				"Failed to get pid pointer for %s/%d",
+-				current->comm, current->pid);
+-			err = -ESRCH;
+-		}
+-		rcu_read_unlock();
+-
+-		if (unlikely(err))
+-			return err;
++		/* tgid is global, while find_get_pid() uses the caller's namespace.
++		 * Keep a reference to the actual thread group leader.
++		 */
++		kctx->task = current->group_leader;
++		get_task_struct(kctx->task);
+ 
+ 		kbase_mem_mmgrab();
+ 		kctx->process_mm = current->mm;

@@ -1,0 +1,175 @@
+--- a/src/gallium/frontends/va/av1_bitstream.c
++++ b/src/gallium/frontends/va/av1_bitstream.c
+@@ -737,6 +737,94 @@
+     return hdr + body_len;
+ }
+
++/* AV1 5.9.30. VA supplies resolved parameters, so inter frames carry
++ * a complete update even when the source loaded parameters from a reference. */
++static void put_film_grain(struct dmd_bitwriter *bw,
++                           const VADecPictureParameterBufferAV1 *p)
++{
++    if (!p->seq_info_fields.fields.film_grain_params_present ||
++        (!p->pic_info_fields.bits.show_frame && !p->pic_info_fields.bits.showable_frame))
++        return;
++
++    const VAFilmGrainStructAV1 *grain = &p->film_grain_info;
++    dmd_bw_put_flag(bw, grain->film_grain_info_fields.bits.apply_grain);
++    if (!grain->film_grain_info_fields.bits.apply_grain)
++        return;
++
++    if (grain->num_y_points > sizeof(grain->point_y_value) ||
++        grain->num_cb_points > sizeof(grain->point_cb_value) ||
++        grain->num_cr_points > sizeof(grain->point_cr_value) ||
++        grain->cb_offset > 511 || grain->cr_offset > 511) {
++        bw->overflow = 1;
++        return;
++    }
++
++    dmd_bw_put_bits(bw, grain->grain_seed, 16);
++    if (p->pic_info_fields.bits.frame_type == 1)  /* INTER_FRAME */
++        dmd_bw_put_flag(bw, 1);  /* update_grain */
++
++    dmd_bw_put_bits(bw, grain->num_y_points, 4);
++    for (unsigned i = 0; i < grain->num_y_points; i++) {
++        dmd_bw_put_bits(bw, grain->point_y_value[i], 8);
++        dmd_bw_put_bits(bw, grain->point_y_scaling[i], 8);
++    }
++
++    const int mono = p->seq_info_fields.fields.mono_chrome;
++    const int from_luma = !mono && grain->film_grain_info_fields.bits.chroma_scaling_from_luma;
++    const int subsampled = p->seq_info_fields.fields.subsampling_x &&
++                           p->seq_info_fields.fields.subsampling_y;
++    const int chroma_points = !mono && !from_luma && (!subsampled || grain->num_y_points);
++    if (!mono)
++        dmd_bw_put_flag(bw, from_luma);
++    if (chroma_points) {
++        dmd_bw_put_bits(bw, grain->num_cb_points, 4);
++        for (unsigned i = 0; i < grain->num_cb_points; i++) {
++            dmd_bw_put_bits(bw, grain->point_cb_value[i], 8);
++            dmd_bw_put_bits(bw, grain->point_cb_scaling[i], 8);
++        }
++        dmd_bw_put_bits(bw, grain->num_cr_points, 4);
++        for (unsigned i = 0; i < grain->num_cr_points; i++) {
++            dmd_bw_put_bits(bw, grain->point_cr_value[i], 8);
++            dmd_bw_put_bits(bw, grain->point_cr_scaling[i], 8);
++        }
++    }
++
++    const unsigned lag = grain->film_grain_info_fields.bits.ar_coeff_lag;
++    const unsigned luma_coeffs = 2 * lag * (lag + 1);
++    const unsigned chroma_coeffs = luma_coeffs + (grain->num_y_points != 0);
++    const unsigned num_cb_points = chroma_points ? grain->num_cb_points : 0;
++    const unsigned num_cr_points = chroma_points ? grain->num_cr_points : 0;
++    dmd_bw_put_bits(bw, grain->film_grain_info_fields.bits.grain_scaling_minus_8, 2);
++    dmd_bw_put_bits(bw, lag, 2);
++    if (grain->num_y_points) {
++        for (unsigned i = 0; i < luma_coeffs; i++)
++            dmd_bw_put_bits(bw, grain->ar_coeffs_y[i] + 128, 8);
++    }
++    if (from_luma || num_cb_points) {
++        for (unsigned i = 0; i < chroma_coeffs; i++)
++            dmd_bw_put_bits(bw, grain->ar_coeffs_cb[i] + 128, 8);
++    }
++    if (from_luma || num_cr_points) {
++        for (unsigned i = 0; i < chroma_coeffs; i++)
++            dmd_bw_put_bits(bw, grain->ar_coeffs_cr[i] + 128, 8);
++    }
++
++    dmd_bw_put_bits(bw, grain->film_grain_info_fields.bits.ar_coeff_shift_minus_6, 2);
++    dmd_bw_put_bits(bw, grain->film_grain_info_fields.bits.grain_scale_shift, 2);
++    if (num_cb_points) {
++        dmd_bw_put_bits(bw, grain->cb_mult, 8);
++        dmd_bw_put_bits(bw, grain->cb_luma_mult, 8);
++        dmd_bw_put_bits(bw, grain->cb_offset, 9);
++    }
++    if (num_cr_points) {
++        dmd_bw_put_bits(bw, grain->cr_mult, 8);
++        dmd_bw_put_bits(bw, grain->cr_luma_mult, 8);
++        dmd_bw_put_bits(bw, grain->cr_offset, 9);
++    }
++    dmd_bw_put_flag(bw, grain->film_grain_info_fields.bits.overlap_flag);
++    dmd_bw_put_flag(bw, grain->film_grain_info_fields.bits.clip_to_restricted_range);
++}
++
+ /* Write uncompressed_header() to bw without trailing_bits or
+  * byte_alignment; the caller selects the terminator for the enclosing OBU:
+  *   OBU_FRAME_HEADER (3) uses trailing_bits (specification 5.9.1);
+@@ -1095,12 +1183,7 @@
+             dmd_bw_put_flag(&bw, 0);     /* is_global[LAST+i] = 0 */
+     }
+
+-    /* film_grain_params() (5.9.30): the section is absent when the sequence
+-     * header's film_grain_params_present is zero.  Mirror that condition here. */
+-    if (p->seq_info_fields.fields.film_grain_params_present &&
+-        (p->pic_info_fields.bits.show_frame ||
+-         p->pic_info_fields.bits.showable_frame))
+-        dmd_bw_put_flag(&bw, 0);         /* apply_grain = 0 */
++    put_film_grain(&bw, p);
+
+     /* Do not write trailing_bits or byte_alignment; the caller selects the
+      * terminator for the enclosing OBU. */
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -3243,6 +3243,45 @@
+     dst->seq_info_fields.fields.film_grain_params_present =
+         p->seq_info_fields.film_grain_params_present;
+
++    const __typeof__(p->film_grain_info) *grain = &p->film_grain_info;
++    if (grain->film_grain_info_fields.apply_grain) {
++        VAFilmGrainStructAV1 *out = &dst->film_grain_info;
++        out->film_grain_info_fields.bits.apply_grain = 1;
++        out->film_grain_info_fields.bits.chroma_scaling_from_luma =
++            grain->film_grain_info_fields.chroma_scaling_from_luma;
++        out->film_grain_info_fields.bits.grain_scaling_minus_8 =
++            grain->film_grain_info_fields.grain_scaling_minus_8;
++        out->film_grain_info_fields.bits.ar_coeff_lag =
++            grain->film_grain_info_fields.ar_coeff_lag;
++        out->film_grain_info_fields.bits.ar_coeff_shift_minus_6 =
++            grain->film_grain_info_fields.ar_coeff_shift_minus_6;
++        out->film_grain_info_fields.bits.grain_scale_shift =
++            grain->film_grain_info_fields.grain_scale_shift;
++        out->film_grain_info_fields.bits.overlap_flag =
++            grain->film_grain_info_fields.overlap_flag;
++        out->film_grain_info_fields.bits.clip_to_restricted_range =
++            grain->film_grain_info_fields.clip_to_restricted_range;
++        out->grain_seed = grain->grain_seed;
++        out->num_y_points = grain->num_y_points;
++        out->num_cb_points = grain->num_cb_points;
++        out->num_cr_points = grain->num_cr_points;
++        out->cb_mult = grain->cb_mult;
++        out->cb_luma_mult = grain->cb_luma_mult;
++        out->cb_offset = grain->cb_offset;
++        out->cr_mult = grain->cr_mult;
++        out->cr_luma_mult = grain->cr_luma_mult;
++        out->cr_offset = grain->cr_offset;
++        memcpy(out->point_y_value, grain->point_y_value, sizeof(out->point_y_value));
++        memcpy(out->point_y_scaling, grain->point_y_scaling, sizeof(out->point_y_scaling));
++        memcpy(out->point_cb_value, grain->point_cb_value, sizeof(out->point_cb_value));
++        memcpy(out->point_cb_scaling, grain->point_cb_scaling, sizeof(out->point_cb_scaling));
++        memcpy(out->point_cr_value, grain->point_cr_value, sizeof(out->point_cr_value));
++        memcpy(out->point_cr_scaling, grain->point_cr_scaling, sizeof(out->point_cr_scaling));
++        memcpy(out->ar_coeffs_y, grain->ar_coeffs_y, sizeof(out->ar_coeffs_y));
++        memcpy(out->ar_coeffs_cb, grain->ar_coeffs_cb, sizeof(out->ar_coeffs_cb));
++        memcpy(out->ar_coeffs_cr, grain->ar_coeffs_cr, sizeof(out->ar_coeffs_cr));
++    }
++
+     if (p->frame_width == 0 || p->frame_height == 0)
+         return false;
+     dst->frame_width_minus1 = p->frame_width - 1;
+@@ -4434,9 +4473,14 @@
+                 tva_mark_broken(c);
+                 return -1;
+             }
++            /* MediaCodec keeps clean references internally. Its display
++             * output and fence must refer to the same VA surface, while
++             * current->target retains the original VA reference identity. */
++            struct pipe_video_buffer *display = av1->film_grain_target
++                ? av1->film_grain_target : target;
+             mtx_lock(&c->pend_mutex);
+             pending = tva_pend_reserve_locked(c, (uint32_t)pending_seq,
+-                                              target, fence);
++                                              display, fence);
+             /* Chromium recycles AV1 surfaces as soon as their VA fence is
+              * replaced.  A late daemon output must never be copied into that
+              * surface, including the ordinary visible-frame path: doing so

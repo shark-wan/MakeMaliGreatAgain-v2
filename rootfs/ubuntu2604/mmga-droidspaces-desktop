@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export ANLAND=1 ANLAND_SOCKET="${ANLAND_SOCKET:-/run/display.sock}"
+export ANLAND_DRM_DEVICE="${ANLAND_DRM_DEVICE:-/dev/dri/card0}"
+export HOME=/home/MMGA USER=MMGA LOGNAME=MMGA
+export XDG_RUNTIME_DIR=/run/mmga-droidspaces-desktop/wayland
+export TERMUX_VA_SOCKET="${TERMUX_VA_SOCKET:-/run/mmga-vaapi/termux-va.sock}"
+export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland KDE_FULL_SESSION=true
+export QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY=wayland-0
+unset DISPLAY
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+as_desktop_user=(setpriv --reuid=MMGA --regid=MMGA --init-groups --)
+desktop_can_write() {
+    # Ubuntu's external test can miss access granted through a supplementary group.
+    "${as_desktop_user[@]}" /bin/bash -c '[[ -w $1 ]]' bash "$1"
+}
+
+[[ -S $ANLAND_SOCKET ]] || fail "Anland socket unavailable: $ANLAND_SOCKET"
+install -d -m 0700 -o MMGA -g MMGA -- "$XDG_RUNTIME_DIR"
+desktop_can_write "$ANLAND_SOCKET" || fail "Anland socket inaccessible to MMGA: $ANLAND_SOCKET"
+[[ -c /dev/mali0 ]] || fail 'Droidspaces does not expose /dev/mali0'
+desktop_can_write /dev/mali0 || fail '/dev/mali0 is inaccessible to MMGA'
+
+runtime=${XDG_RUNTIME_DIR%/wayland}
+if [[ ! -c $ANLAND_DRM_DEVICE ]] || ! desktop_can_write "$ANLAND_DRM_DEVICE"; then
+    [[ $ANLAND_DRM_DEVICE =~ ^/dev/dri/(card[0-9]+)$ ]] || fail "Invalid DRM card path: $ANLAND_DRM_DEVICE"
+    card=${BASH_REMATCH[1]}
+    read -r dev <"/sys/class/drm/$card/dev"
+    [[ $dev =~ ^226:([0-9]+)$ ]] || fail "Unexpected DRM device number: $dev"
+    minor=${BASH_REMATCH[1]}
+    install -d -m 0755 "$runtime/drm"
+    mount -t tmpfs -o nosuid,noexec,mode=0755,size=64k tmpfs "$runtime/drm"
+    mknod -m 0660 "$runtime/drm/$card" c 226 "$minor"
+    chown root:MMGA "$runtime/drm/$card"
+    ANLAND_DRM_DEVICE=$runtime/drm/$card
+fi
+export XWAYLAND_GBM_DEVICE=$ANLAND_DRM_DEVICE
+
+# Keep MediaTek V4L2 decoders out of the guest desktop mount namespace.
+# Browser fallback queries can fault the Android kernel on affected drivers.
+for decoder in /sys/bus/platform/drivers/mtk-vcodec-dec/*/video4linux/video*/dev; do
+    [[ -r $decoder ]] || continue
+    read -r dev <"$decoder"
+    [[ $dev =~ ^81:([0-9]+)$ ]] || fail "Unexpected V4L2 device number: $dev"
+    device=$(printf '51:%x' "${BASH_REMATCH[1]}")
+    for node in /dev/video*; do
+        [[ -c $node && $(stat -Lc '%t:%T' -- "$node") == "$device" ]] || continue
+        [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] || fail 'Private desktop mounts are required'
+        [[ -e $runtime/inaccessible-video ]] || install -m 000 /dev/null "$runtime/inaccessible-video"
+        mount --bind "$runtime/inaccessible-video" "$node"
+        [[ ! -c $node ]]
+    done
+done
+
+set -a
+source /etc/mmga/graphics.env
+set +a
+if [[ ! -v PANVK_KBASE_DRI3 ]]; then
+    adapter=/sys/module/mmga_mali_pidns
+    if [[ -r $adapter/parameters/active && $(<"$adapter/parameters/active") == Y ]] &&
+        build_note=$(sha256sum "$adapter/notes/.note.gnu.build-id" 2>/dev/null) &&
+        [[ ${build_note%% *} == 33896046f680adbb3d2df6d08ce7decb939d846d54fc0c207a20cf4061b3f9ea ]]; then
+        export PANVK_KBASE_DRI3=1
+    fi
+fi
+export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+
+cd "$HOME"
+exec "${as_desktop_user[@]}" dbus-run-session -- /bin/sh -c '
+    dbus-update-activation-environment --all
+    /usr/bin/pipewire >>"$XDG_RUNTIME_DIR/mmga-audio.log" 2>&1 &
+    pipewire_pid=$!
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] || break
+        kill -0 "$pipewire_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
+        /usr/bin/wireplumber >>"$XDG_RUNTIME_DIR/mmga-audio.log" 2>&1 &
+        /usr/bin/pipewire-pulse >>"$XDG_RUNTIME_DIR/mmga-audio.log" 2>&1 &
+    fi
+    exec /usr/bin/startplasma-wayland
+'

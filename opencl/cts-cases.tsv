@@ -1,0 +1,5 @@
+# executable	case	gate
+test_printf	int	required
+test_kernel_image_methods	2D	required
+test_atomics	atomic_add	required
+test_subgroups	work_item_functions_core	required

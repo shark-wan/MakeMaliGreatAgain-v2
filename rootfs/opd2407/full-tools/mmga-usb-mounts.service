@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare USB storage mount propagation for the Droidspaces desktop
+ConditionPathExists=/run/droidspaces/container.config
+DefaultDependencies=no
+After=local-fs.target
+Before=mmga-droidspaces-desktop.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/mmga-usb-manager-backend prepare
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

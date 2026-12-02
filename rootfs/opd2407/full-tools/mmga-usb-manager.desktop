@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=USB Manager
+Name[zh_CN]=USB 管理器
+Comment=Manage USB storage and Android devices
+Comment[zh_CN]=管理 USB 存储与 Android 设备
+Exec=mmga-usb-manager
+Icon=drive-removable-media-usb
+Terminal=false
+Categories=System;

@@ -1,0 +1,56 @@
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -27,2 +27,3 @@
+ #include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
+ #include "libavutil/opt.h"
+@@ -1506,2 +1507,5 @@
+             ret = ff_decode_get_packet(avctx, s->pkt);
++            if (ret == AVERROR_EOF && avctx->pix_fmt == AV_PIX_FMT_VAAPI)
++                av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " input_eof=av1\n",
++                       av_gettime_relative());
+             if (ret < 0)
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -37,2 +37,3 @@
+ #include "libavutil/stereo3d.h"
++#include "libavutil/time.h"
+ #include "libavutil/timecode.h"
+@@ -3756,2 +3757,5 @@
+     if (ret == AVERROR_EOF) {
++        if (avctx->pix_fmt == AV_PIX_FMT_VAAPI)
++            av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " input_eof=hevc\n",
++                   av_gettime_relative());
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -23,2 +23,3 @@
+ #include "libavutil/mem.h"
++#include "libavutil/time.h"
+ #include "libavutil/pixdesc.h"
+@@ -196,2 +197,5 @@
+     vas = vaEndPicture(ctx->hwctx->display, ctx->va_context);
++    av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64
++           " va_end_picture context=%#x surface=%#x status=%d\n",
++           av_gettime_relative(), ctx->va_context, pic->output_surface, vas);
+     if (vas != VA_STATUS_SUCCESS) {
+--- a/libavfilter/vf_hwdownload.c
++++ b/libavfilter/vf_hwdownload.c
+@@ -24,0 +25 @@
++#include "libavutil/time.h"
+@@ -138,0 +140,4 @@
++    if (input->format == AV_PIX_FMT_VAAPI)
++        av_log(ctx, AV_LOG_INFO, "mmga t=%" PRId64
++               " hwdownload_begin surface=%#" PRIxPTR " pts=%" PRId64 "\n",
++               av_gettime_relative(), (uintptr_t)input->data[3], input->pts);
+@@ -139,0 +145,4 @@
++    if (input->format == AV_PIX_FMT_VAAPI)
++        av_log(ctx, AV_LOG_INFO, "mmga t=%" PRId64
++               " hwdownload_end surface=%#" PRIxPTR " status=%d\n",
++               av_gettime_relative(), (uintptr_t)input->data[3], err);
+--- a/fftools/ffmpeg_dec.c
++++ b/fftools/ffmpeg_dec.c
+@@ -754,0 +755,3 @@
++        if (ret == AVERROR_EOF && dec->pix_fmt == AV_PIX_FMT_VAAPI)
++            av_log(dec, AV_LOG_INFO, "mmga t=%" PRId64 " cli_decoder_eof\n",
++                   av_gettime_relative());

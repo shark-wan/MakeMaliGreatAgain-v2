@@ -1,0 +1,178 @@
+Subject: Anland 5.24: Prefetch the next Android output slot
+
+Dequeue the spare slot during producer rendering and retain its acquire fence.
+Submit it when Android releases the slot and the producer has consumed the
+current selection. Validate the current producer fence before queuing it.
+
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+@@ -1307,6 +1307,13 @@
+     uint64_t submitted_ns;
+ };
+ 
++struct dequeued_frame {
++    ANativeWindowBuffer *buffer;
++    int index;
++    int fence_fd;
++    uint64_t dequeued_ns;
++};
++
+ enum frame_result {
+     FRAME_READY = 1,
+     FRAME_RETRY = 0,
+@@ -1314,8 +1321,8 @@
+     FRAME_STOP = -2,
+ };
+ 
+-static enum frame_result submit_frame(struct consumer_state *s,
+-                                      struct submitted_frame *frame,
++static enum frame_result dequeue_frame(struct consumer_state *s,
++                                      struct dequeued_frame *frame,
+                                       bool speculative)
+ {
+     ANativeWindowBuffer *buffer = NULL;
+@@ -1347,6 +1354,33 @@
+         return FRAME_RETIRE;
+     }
+ 
++    *frame = (struct dequeued_frame) {
++        .buffer = buffer,
++        .index = index,
++        .fence_fd = fence,
++        .dequeued_ns = dequeued_ns,
++    };
++    return FRAME_READY;
++}
++
++static void cancel_frame(struct consumer_state *s, struct dequeued_frame *frame)
++{
++    if (frame->buffer)
++        api.cancelBuffer(s->window, frame->buffer, frame->fence_fd);
++    frame->buffer = NULL;
++}
++
++static enum frame_result submit_frame(struct consumer_state *s,
++                                      struct dequeued_frame *slot,
++                                      struct submitted_frame *frame,
++                                      bool speculative)
++{
++    if (!slot->buffer) {
++        enum frame_result result = dequeue_frame(s, slot, speculative);
++        if (result != FRAME_READY)
++            return result;
++    }
++    int fence = slot->fence_fd;
+     if (fence >= 0) {
+         uint64_t start_ns = monotonic_now_ns();
+         int status = speculative ? sync_fence_status(fence)
+@@ -1354,25 +1388,27 @@
+         pacing_add(&s->pacing.acquire_fence_wait, monotonic_now_ns() - start_ns);
+         if (status < 0 && s->running) {
+             LOGE("Android buffer fence failed; retiring buffer pool: %s", strerror(errno));
+-            close(fence);
+             return FRAME_RETIRE;
+         }
+-        if (status <= 0 || !s->running) {
+-            api.cancelBuffer(s->window, buffer, fence);
+-            return s->running ? FRAME_RETRY : FRAME_STOP;
+-        }
++        if (!s->running)
++            return FRAME_STOP;
++        if (status == 0)
++            return FRAME_RETRY;
+         close(fence);
++        slot->fence_fd = -1;
+     }
+-    if (!s->running) {
+-        api.cancelBuffer(s->window, buffer, -1);
++    if (!s->running)
+         return FRAME_STOP;
+-    }
++    ANativeWindowBuffer *buffer = slot->buffer;
++    const int index = slot->index;
++    const uint64_t dequeued_ns = slot->dequeued_ns;
+     if (s->buffer_queued_at_ns[index] && dequeued_ns >= s->buffer_queued_at_ns[index])
+         pacing_add(&s->pacing.buffer_reuse, dequeued_ns - s->buffer_queued_at_ns[index]);
+     s->buffer_queued_at_ns[index] = 0;
+ 
+     int completion_fd = -1;
+     int submitted = select_dmabuf(s->ctx, index, &completion_fd);
++    slot->buffer = NULL;
+     if (submitted < 0)
+         return FRAME_RETIRE;
+     if (submitted == 0) {
+@@ -1394,6 +1430,7 @@
+ {
+     struct consumer_state *s = arg;
+     struct submitted_frame frame = {0};
++    struct dequeued_frame spare = {0};
+     bool recovering_pool = false;
+     unsigned pool_recovery_attempts = 0;
+     LOGI("render thread started");
+@@ -1430,7 +1467,7 @@
+         }
+ 
+         if (!frame.buffer) {
+-            enum frame_result submitted = submit_frame(s, &frame, false);
++            enum frame_result submitted = submit_frame(s, &spare, &frame, false);
+             if (submitted == FRAME_STOP)
+                 break;
+             if (submitted == FRAME_RETIRE)
+@@ -1441,6 +1478,9 @@
+             }
+         }
+ 
++        if (s->pipeline_frames && dequeue_frame(s, &spare, true) < 0)
++            goto retire;
++
+         const struct submitted_frame current = frame;
+         frame = (struct submitted_frame){0};
+         int fence = -1;
+@@ -1448,17 +1488,20 @@
+         int frame_error = errno;
+         close(current.completion_fd);
+ 
+-        if (ready == 0 && fence >= 0) {
+-            int status = sync_fence_status(fence);
+-            if (status == 0 && s->pipeline_frames && s->running) {
+-                /* The reply consumes the selection. Keep the current slot
+-                 * dequeued while the producer begins rendering into the next. */
+-                enum frame_result next = submit_frame(s, &frame, true);
+-                if (next < 0) {
++        int status = -1;
++        if (ready == 0)
++            status = fence < 0 ? 1 : sync_fence_status(fence);
++        if (status >= 0 && s->pipeline_frames && s->running) {
++            /* Dequeue while the producer is rendering. Submit the next slot as
++             * soon as the protocol allows it, once Android has released it. */
++            enum frame_result next = submit_frame(s, &spare, &frame, true);
++            if (next < 0) {
++                if (fence >= 0)
+                     close(fence);
+-                    goto retire;
+-                }
++                goto retire;
+             }
++        }
++        if (ready == 0) {
+             if (status == 0)
+                 ready = wait_sync_fence(fence, &s->running);
+             else if (status < 0)
+@@ -1495,6 +1538,9 @@
+         continue;
+ 
+ retire:
++        if (spare.buffer && spare.fence_fd >= 0)
++            close(spare.fence_fd);
++        spare.buffer = NULL;
+         if (frame.buffer) {
+             close(frame.completion_fd);
+             frame = (struct submitted_frame){0};
+@@ -1504,6 +1550,7 @@
+             break;
+     }
+ 
++    cancel_frame(s, &spare);
+     if (frame.buffer) {
+         close(frame.completion_fd);
+         retire_buffer_pool(s);

@@ -1,0 +1,55 @@
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+@@ -2116,17 +2116,35 @@
+ }
+ 
+ #if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++static LazyLogModule sMmgaVaapiTiming("MmgaVaapiTiming");
++
+ bool FFmpegVideoDecoder<LIBAV_VER>::GetVAAPISurfaceDescriptor(
+     VADRMPRIMESurfaceDescriptor* aVaDesc) {
++  const bool trace = MOZ_LOG_TEST(sMmgaVaapiTiming, LogLevel::Info);
+   VASurfaceID surface_id = (VASurfaceID)(uintptr_t)mFrame->data[3];
++  const TimeStamp start = trace ? TimeStamp::Now() : TimeStamp();
+   VAStatus vas = VALibWrapper::sFuncs.vaExportSurfaceHandle(
+       mDisplay, surface_id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+       VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, aVaDesc);
++  const TimeStamp exported = trace ? TimeStamp::Now() : TimeStamp();
+   if (vas != VA_STATUS_SUCCESS) {
++    if (trace) {
++      MOZ_LOG_FMT(sMmgaVaapiTiming, LogLevel::Info,
++                  "VA-API descriptor pts_us={} export_us={:.1f} export_status={}",
++                  GetFramePts(mFrame), (exported - start).ToMicroseconds(), vas);
++    }
+     FFMPEG_LOG("GetVAAPISurfaceDescriptor(): vaExportSurfaceHandle failed");
+     return false;
+   }
+   vas = VALibWrapper::sFuncs.vaSyncSurface(mDisplay, surface_id);
++  if (trace) {
++    const TimeStamp synced = TimeStamp::Now();
++    MOZ_LOG_FMT(sMmgaVaapiTiming, LogLevel::Info,
++                "VA-API descriptor pts_us={} export_us={:.1f} sync_us={:.1f} "
++                "sync_status={}",
++                GetFramePts(mFrame), (exported - start).ToMicroseconds(),
++                (synced - exported).ToMicroseconds(), vas);
++  }
+   if (vas != VA_STATUS_SUCCESS) {
+     FFMPEG_LOG("GetVAAPISurfaceDescriptor(): vaSyncSurface failed");
+   }
+@@ -2152,8 +2170,16 @@
+     mVideoFramePool =
+         MakeUnique<VideoFramePool<LIBAV_VER>>(context->initial_pool_size);
+   }
++  const bool trace = MOZ_LOG_TEST(sMmgaVaapiTiming, LogLevel::Info);
++  const TimeStamp start = trace ? TimeStamp::Now() : TimeStamp();
+   auto surface = mVideoFramePool->GetVideoFrameSurface(
+       vaDesc, mFrame->width, mFrame->height, mCodecContext, mFrame, mLib);
++  if (trace) {
++    const TimeStamp acquired = TimeStamp::Now();
++    MOZ_LOG_FMT(sMmgaVaapiTiming, LogLevel::Info,
++                "VA-API frame pool pts_us={} frame_pool_us={:.1f} success={}",
++                aPts, (acquired - start).ToMicroseconds(), !!surface);
++  }
+   if (!surface) {
+     FFMPEG_LOG("CreateImageVAAPI(): failed to get VideoFrameSurface");
+     return MediaResult(NS_ERROR_DOM_MEDIA_DECODE_ERR,

@@ -1,0 +1,17 @@
+[Unit]
+Description=Install Google Chrome from the official ARM64 APT repository
+ConditionPathExists=/run/droidspaces/container.config
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mmga-install-chrome
+TimeoutStartSec=20min
+Restart=on-failure
+RestartSec=2min
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

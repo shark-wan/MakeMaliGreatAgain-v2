@@ -1,0 +1,32 @@
+# MMGA optional VA bridge source pins
+# Upstream trees are inputs to the build; they are not vendored here.
+termux_va_repo=https://github.com/lfdevs/termux-va.git
+termux_va_commit=8b3bb8dc87c6f018817da731d5642c644a13d39d
+termux_va_commit_time=2026-11-12T11:48:51+08:00
+termux_va_commit_subject=docs: add notes on support in Termux native
+termux_va_branch=main
+
+mesa_repo=https://github.com/lfdevs/mesa-for-android-container.git
+mesa_commit=88bc9c3320a5e58bfebe6874be9a8dfd96c2b977
+mesa_commit_time=2026-11-22T14:39:01+08:00
+mesa_commit_subject=ci: add workflows to build PanVK
+mesa_branch=adreno-main
+mesa_candidate_branch=test/termux-va/protect-reordered-outputs
+mesa_candidate_commit=07cd3a1148a88aa8b939c48ddab5fb2fb03c2b94
+
+# The installed Debian ELFs are explicit imported assets. Their complete
+# source-level producer identity is unresolved from the local source snapshots.
+debian_bridge_so_sha256=60399cbe322811e16d2af689b2eeacb726a20538cce965e9d328b3f9894c516b
+debian_shim_so_sha256=7b01a617a561c8fdfdde3847ec774421e8c01b9aa54d4d3df90e70047169bb68
+debian_bridge_build_id=f0e1d820535fc7c28b2a17c9f15901c071e8812b
+debian_shim_build_id=5960ee057a73e02d373c748aab2589c665bbb2b0
+debian_bridge_soname=libgallium-27.0.0-devel.so
+debian_shim_soname=libtva_drm_shim_wayland.so
+debian_bridge_va_init=__vaDriverInit_1_22
+
+# The existing Android daemon matches upstream except for a local seven-line
+# decoder-name diagnostic. The patch records that delta.
+existing_daemon_sha256=fc17704eb25501de785a8fce18415eafdd16913232797aaa776f242a393443fb
+existing_daemon_source_sha256=239267207f0253d83394b696ab8d720f186d3a15b4a4d108a62dadb12d5581a4
+upstream_daemon_source_sha256=b6dec0165effc45a649e73135316577657d5bf3d78f9636958f33490f835b6d2
+protocol_source_sha256=ebde7f694d07a73f5d080bc89a5ab53cf4da71c59f9883221e854a1df5c8748c

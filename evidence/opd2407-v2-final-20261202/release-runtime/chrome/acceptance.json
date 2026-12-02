@@ -1,0 +1,71 @@
+{
+  "pass": false,
+  "checks": {
+    "default_playback": false,
+    "mali_playback": true,
+    "same_fixture": true,
+    "mali_renderer": true,
+    "sandboxed_gpu_with_both_drivers": false,
+    "platform_decoder": false,
+    "android_mediacodec_300_frames": false
+  },
+  "gpu_pid": 12796,
+  "playback_gpu_status": {
+    "pid": 12796,
+    "type": "gpu-process",
+    "uid": [
+      "9000",
+      "9000",
+      "9000",
+      "9000"
+    ],
+    "seccomp": "0",
+    "no_new_privs": "1",
+    "seccomp_filters": "0",
+    "driver_mappings": [
+      "/opt/mmga/mesa-27/lib/aarch64-linux-gnu/libvulkan_panfrost.so",
+      "/usr/lib/aarch64-linux-gnu/mmga-vaapi/dri/libgallium_drv_video.so"
+    ]
+  },
+  "privileged_gpu_samples": [
+    {
+      "seccomp": 0,
+      "filters": 0,
+      "panvk": true,
+      "mmga_vaapi": false
+    },
+    {
+      "seccomp": 0,
+      "filters": 0,
+      "panvk": true,
+      "mmga_vaapi": true
+    }
+  ],
+  "mediacodec": null,
+  "default_playback": {
+    "url": "file:///run/mmga-droidspaces-desktop/wayland/mmga-chromium.kxjtb0hr/avc.html",
+    "visible": true,
+    "ended": true,
+    "time": 10,
+    "duration": 10,
+    "width": 1280,
+    "height": 720,
+    "frames": 300,
+    "dropped": 0,
+    "presented": 300,
+    "error": null
+  },
+  "mali_playback": {
+    "url": "file:///run/mmga-droidspaces-desktop/wayland/mmga-chromium.q93hj_np/avc.html",
+    "visible": true,
+    "ended": true,
+    "time": 10,
+    "duration": 10,
+    "width": 1280,
+    "height": 720,
+    "frames": 300,
+    "dropped": 0,
+    "presented": 300,
+    "error": null
+  }
+}

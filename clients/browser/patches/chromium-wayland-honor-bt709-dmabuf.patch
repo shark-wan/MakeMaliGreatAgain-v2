@@ -1,0 +1,92 @@
+diff --git a/ui/ozone/common/native_pixmap_egl_binding.cc b/ui/ozone/common/native_pixmap_egl_binding.cc
+index 31877f4..63989f7 100644
+--- a/ui/ozone/common/native_pixmap_egl_binding.cc
++++ b/ui/ozone/common/native_pixmap_egl_binding.cc
+@@ -65,14 +65,15 @@ std::unique_ptr<NativePixmapGLBinding> NativePixmapEGLBinding::Create(
+     gfx::Size plane_size,
+     const gfx::ColorSpace& color_space,
+     GLenum target,
+-    GLuint texture_id) {
++    GLuint texture_id,
++    bool honor_bt709) {
+   DCHECK_GT(texture_id, 0u);
+
+   auto binding = std::make_unique<NativePixmapEGLBinding>(
+       plane_size, plane_format, plane_index);
+
+   if (!binding->InitializeFromNativePixmap(std::move(pixmap), color_space,
+-                                           target, texture_id)) {
++                                           target, texture_id, honor_bt709)) {
+     LOG(ERROR) << "Unable to initialize binding from pixmap";
+     return nullptr;
+   }
+@@ -88,7 +89,8 @@ bool NativePixmapEGLBinding::InitializeFromNativePixmap(
+     scoped_refptr<gfx::NativePixmap> pixmap,
+     const gfx::ColorSpace& color_space,
+     GLenum target,
+-    GLuint texture_id) {
++    GLuint texture_id,
++    bool honor_bt709) {
+   DCHECK(!pixmap_);
+   if (GetFourCCFormatFromSharedImageFormat(format_) == DRM_FORMAT_INVALID) {
+     LOG(ERROR) << "Unsupported format: " << format_.ToString();
+@@ -133,6 +135,12 @@ bool NativePixmapEGLBinding::InitializeFromNativePixmap(
+       case gfx::ColorSpace::MatrixID::BT2020_NCL:
+         attrs.push_back(EGL_ITU_REC2020_EXT);
+         break;
++      case gfx::ColorSpace::MatrixID::BT709:
++        if (honor_bt709) {
++          attrs.push_back(EGL_ITU_REC709_EXT);
++          break;
++        }
++        [[fallthrough]];
+       default:
+         attrs.push_back(EGL_ITU_REC601_EXT);
+     }
+diff --git a/ui/ozone/common/native_pixmap_egl_binding.h b/ui/ozone/common/native_pixmap_egl_binding.h
+index 61fb0de..7147131 100644
+--- a/ui/ozone/common/native_pixmap_egl_binding.h
++++ b/ui/ozone/common/native_pixmap_egl_binding.h
+@@ -31,7 +31,8 @@ class NativePixmapEGLBinding : public NativePixmapGLBinding {
+   // |texture_id| to |target| followed by binding the image to |target|. The
+   // color space is for the external sampler: When we sample the YUV buffer as
+   // RGB, we need to tell it the encoding (BT.601, BT.709, or BT.2020) and range
+-  // (limited or null), and |color_space| conveys this.
++  // (limited or full), and |color_space| conveys this. Wayland can honor
++  // BT.709 without applying the local DRM/KMS overlay color convention.
+   static std::unique_ptr<NativePixmapGLBinding> Create(
+       scoped_refptr<gfx::NativePixmap> pixmap,
+       viz::SharedImageFormat plane_format,
+@@ -39,7 +40,8 @@ class NativePixmapEGLBinding : public NativePixmapGLBinding {
+       gfx::Size plane_size,
+       const gfx::ColorSpace& color_space,
+       GLenum target,
+-      GLuint texture_id);
++      GLuint texture_id,
++      bool honor_bt709 = false);
+
+  private:
+   // Create an EGLImage from a given NativePixmap and bind |texture_id| to
+@@ -48,7 +50,8 @@ class NativePixmapEGLBinding : public NativePixmapGLBinding {
+   bool InitializeFromNativePixmap(scoped_refptr<gfx::NativePixmap> pixmap,
+                                   const gfx::ColorSpace& color_space,
+                                   GLenum target,
+-                                  GLuint texture_id);
++                                  GLuint texture_id,
++                                  bool honor_bt709);
+
+   gl::ScopedEGLImage egl_image_;
+   const gfx::Size size_;
+diff --git a/ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc b/ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc
+index 2605b0e..b2cefa1 100644
+--- a/ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc
++++ b/ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc
+@@ -107,7 +107,7 @@ std::unique_ptr<NativePixmapGLBinding> GLOzoneEGLWayland::ImportNativePixmap(
+     GLuint texture_id) {
+   return NativePixmapEGLBinding::Create(pixmap, plane_format, plane_index,
+                                         plane_size, color_space, target,
+-                                        texture_id);
++                                        texture_id, /*honor_bt709=*/true);
+ }
+
+ scoped_refptr<gl::GLSurface> GLOzoneEGLWayland::CreateViewGLSurface(

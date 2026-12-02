@@ -1,0 +1,15 @@
+[Unit]
+Description=USB manager socket for the Droidspaces desktop account
+ConditionPathExists=/run/droidspaces/container.config
+Requires=mmga-usb-mounts.service
+After=mmga-usb-mounts.service
+
+[Socket]
+Accept=yes
+ListenStream=/run/mmga-usb-manager.sock
+SocketGroup=mmga
+SocketMode=0660
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=Generate unique OpenSSH host keys for this Droidspaces container
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+RemainAfterExit=yes

@@ -1,0 +1,148 @@
+SPDX-License-Identifier: MIT
+
+PanVK kbase: Add opt-in BO lifetime diagnostics
+
+Record the mapped GPU VA separately from the ioctl cookie for fault
+correlation. The diagnostic build logs successful imports, native BOs,
+and the start of BO cleanup only when PANVK_KBASE_BO_TRACE is enabled.
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 090872f..20b60c9 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -38,11 +38,14 @@
+ #include <fcntl.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <poll.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -278,6 +281,52 @@ struct kbase_kmod_bo {
+    struct list_head nc_link;
+ };
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(kbase_bo_trace, "PANVK_KBASE_BO_TRACE", false)
++
++static void
++kbase_trace_bo(const struct kbase_kmod_bo *bo, const char *event,
++               const char *kind, uint64_t ioctl_va, uint64_t requested_flags,
++               uint64_t returned_flags)
++{
++   if (!debug_get_option_kbase_bo_trace())
++      return;
++
++   const int saved_errno = errno;
++   const int64_t mono_ns = os_time_get_nano();
++   uint64_t inode = 0;
++   char exporter[64] = "-";
++   if (bo->dmabuf_fd >= 0 && kind) {
++      struct stat st;
++      if (fstat(bo->dmabuf_fd, &st) == 0)
++         inode = st.st_ino;
++
++      char path[64];
++      snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", bo->dmabuf_fd);
++      FILE *fdinfo = fopen(path, "re");
++      if (fdinfo) {
++         char line[128];
++         while (fgets(line, sizeof(line), fdinfo)) {
++            if (sscanf(line, "exp_name: %63s", exporter) == 1)
++               break;
++         }
++         fclose(fdinfo);
++      }
++   }
++
++   /* Per-process records. The kbase fd distinguishes simultaneously open
++    * contexts; the BO handle and VA identify the allocation within it. */
++   fprintf(stderr,
++           "panvk-kbase-bo event=%s mono_ns=%" PRId64 " pid=%ld tid=%ld"
++           " ctx_fd=%d handle=%" PRIu32 " gpu_va=0x%" PRIx64
++           " bytes=%" PRIu64 " kind=%s dmabuf_inode=%" PRIu64
++           " exporter=%s ioctl_va=0x%" PRIx64 " req_flags=0x%" PRIx64
++           " ret_flags=0x%" PRIx64 "\n",
++           event, mono_ns, (long)getpid(), syscall(SYS_gettid), bo->base.dev->fd,
++           bo->base.handle, bo->gpu_va, bo->base.size, kind ? kind : "-", inode,
++           exporter, ioctl_va, requested_flags, returned_flags);
++   errno = saved_errno;
++}
++
+ bool
+ kbase_kmod_supports_dmabuf(const struct pan_kmod_dev *dev)
+ {
+@@ -1962,10 +2011,11 @@ kbase_kmod_bo_import_host(struct pan_kmod_dev *dev, void *host_ptr,
+       uint64_t length;
+    } user_buf = { (uintptr_t)host_ptr, size };
+ 
++   const uint64_t import_flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++                                 BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
+    union kbase_ioctl_mem_import req = {
+       .in = {
+-         .flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+-                  BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
++         .flags = import_flags,
+          .phandle = (uintptr_t)&user_buf,
+          .type = BASE_MEM_IMPORT_TYPE_USER_BUFFER,
+       },
+@@ -2004,6 +2054,8 @@ kbase_kmod_bo_import_host(struct pan_kmod_dev *dev, void *host_ptr,
+    uint32_t handle = p_atomic_inc_return(&kbase_dev->next_handle);
+    pan_kmod_bo_init(&kbase_bo->base, dev, NULL, bo_size,
+                     PAN_KMOD_BO_FLAG_IMPORTED, handle);
++   kbase_trace_bo(kbase_bo, "alloc", "user_buffer", req.out.gpu_va,
++                  import_flags, req.out.flags);
+    return &kbase_bo->base;
+ }
+ 
+@@ -2162,6 +2214,9 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
+ 
+    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm, bo_size, flags,
+                     handle);
++   kbase_trace_bo(kbase_bo, "alloc",
++                  external_import ? "external_dmabuf" : "heap_dmabuf",
++                  req.out.gpu_va, import_flags, req.out.flags);
+ 
+    /* Host-visible memory on JM is a dma-heap buffer the CPU writes through
+     * its own (cached) dma-buf mapping. When the kernel did not grant
+@@ -2305,6 +2360,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+     * Linux 6.12) reject ALLOC_EX with ENOTTY: fall back to MEM_ALLOC until
+     * one path has succeeded, then stick to it. */
+    uint32_t path = p_atomic_read(&kbase_dev->mem_alloc_path);
++   uint64_t requested_flags = alloc_flags;
+    bool done = false;
+ 
+    if (kbase_dev->is_csf &&
+@@ -2355,7 +2411,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       if (ret && (errno == EINVAL || errno == ENOMEM) &&
+           (alloc_flags & KBASE_JM_MEM_TILER_ALIGN_TOP)) {
+          /* Kernel without TILER_ALIGN_TOP: the old full-size behaviour. */
+-         req.in.flags = alloc_flags & ~KBASE_JM_MEM_TILER_ALIGN_TOP;
++         requested_flags = alloc_flags & ~KBASE_JM_MEM_TILER_ALIGN_TOP;
++         req.in.flags = requested_flags;
+          req.in.commit_pages = 0;
+          ret = ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+          commit_pages = 0;
+@@ -2421,6 +2478,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+ 
+    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm,
+                     va_pages * page_size, kmod_flags, handle);
++   kbase_trace_bo(kbase_bo, "alloc", "native", alloc_gpu_va, requested_flags,
++                  alloc_flags);
+    return &kbase_bo->base;
+ 
+ err_free_bo:
+@@ -2442,6 +2501,7 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+       simple_mtx_unlock(&kbase_dev->nc_lock);
+    }
+ 
++   kbase_trace_bo(kbase_bo, "free_begin", NULL, 0, 0, 0);
+    pan_kmod_bo_cleanup(bo);
+ 
+    /* For SAME_VA regions, munmap() alone tears the whole region down

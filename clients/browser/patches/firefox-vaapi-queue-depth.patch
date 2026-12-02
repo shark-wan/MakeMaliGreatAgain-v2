@@ -1,0 +1,245 @@
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+index b4d5549..473b9fa 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+@@ -38,6 +38,7 @@
+ #include "mozilla/gfx/gfxVars.h"
+ #include "mozilla/layers/KnowsCompositor.h"
+ #include "nsPrintfCString.h"
++#include "prenv.h"
+ #if LIBAVCODEC_VERSION_MAJOR >= 57
+ #  include "mozilla/layers/TextureClient.h"
+ #endif
+@@ -602,6 +603,14 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::InitVAAPIDecoder() {
+
+   AdjustHWDecodeLogging();
+
++  if (XRE_IsRDDProcess() && mCodecID == AV_CODEC_ID_H264 && !mLowLatency) {
++    const char* depth = PR_GetEnv("MMGA_FIREFOX_VAAPI_QUEUE_DEPTH");
++    mDeferVAAPIExport = depth && strcmp(depth, "2") == 0;
++    if (mDeferVAAPIExport) {
++      FFMPEG_LOG("  MMGA VA-API queue depth 2");
++    }
++  }
++
+   FFMPEG_LOG("  VA-API FFmpeg init successful");
+   releaseVAAPIdecoder.release();
+   return NS_OK;
+@@ -1504,6 +1513,16 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+     MediaRawData* aSample, uint8_t* aData, int aSize, bool* aGotFrame,
+     MediaDataDecoder::DecodedData& aResults) {
+   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
++#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++  if (!aData && mDeferredVAAPIInput) {
++    FFMPEG_LOG("  MMGA VA-API drain pending pts={}",
++               GetFramePts(mDeferredVAAPIFrame));
++    MediaResult rv = ExportDeferredVAAPIFrame(aResults);
++    if (NS_FAILED(rv)) {
++      return rv;
++    }
++  }
++#endif
+   AVPacket* packet;
+
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+@@ -1683,7 +1702,21 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+                                aResults);
+       }
+ #      endif
+-      else {
++      else if (mDeferVAAPIExport && aData) {
++        rv = ExportDeferredVAAPIFrame(aResults);
++        if (NS_FAILED(rv)) {
++          return rv;
++        }
++        // PrepareFrame() can reuse the old slot. Keep the current surface's
++        // reference until the next successful receive or the start of drain.
++        std::swap(mFrame, mDeferredVAAPIFrame);
++        mDeferredVAAPIInput.emplace(
++            DeferredVAAPIInput{fpos, aSample->mTime, aSample->mDuration});
++        if (aGotFrame && !aResults.IsEmpty()) {
++          *aGotFrame = true;
++        }
++        continue;
++      } else {
+         rv = CreateImageVAAPI(fpos, GetFramePts(mFrame), Duration(mFrame),
+                               aResults);
+       }
+@@ -1722,7 +1755,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+       return rv;
+     }
+
+-    RecordFrame(aSample, aResults.LastElement());
++    RecordFrame(aSample->mTime, aSample->mDuration, aResults.LastElement());
+     if (aGotFrame) {
+       *aGotFrame = true;
+     }
+@@ -1771,8 +1804,9 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+     return rv;
+   }
+
+-  mTrackingId.apply(
+-      [&](const auto&) { RecordFrame(aSample, aResults.LastElement()); });
++  mTrackingId.apply([&](const auto&) {
++    RecordFrame(aSample->mTime, aSample->mDuration, aResults.LastElement());
++  });
+
+   if (aGotFrame) {
+     *aGotFrame = true;
+@@ -1781,8 +1815,8 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+ #endif
+ }
+
+-void FFmpegVideoDecoder<LIBAV_VER>::RecordFrame(const MediaRawData* aSample,
+-                                                const MediaData* aData) {
++void FFmpegVideoDecoder<LIBAV_VER>::RecordFrame(
++    const TimeUnit& aStart, const TimeUnit& aDuration, const MediaData* aData) {
+   mPerformanceRecorder.Record(
+       aData->mTimecode.ToMicroseconds(), [&](auto& aStage) {
+         aStage.SetResolution(mFrame->width, mFrame->height);
+@@ -1825,8 +1859,8 @@ void FFmpegVideoDecoder<LIBAV_VER>::RecordFrame(const MediaRawData* aSample,
+         aStage.SetColorDepth(GetColorDepth(mCodecContext->pix_fmt));
+         aStage.SetYUVColorSpace(GetFrameColorSpace());
+         aStage.SetColorRange(GetFrameColorRange());
+-        aStage.SetStartTimeAndEndTime(aSample->mTime.ToMicroseconds(),
+-                                      aSample->GetEndTime().ToMicroseconds());
++        aStage.SetStartTimeAndEndTime(aStart.ToMicroseconds(),
++                                      (aStart + aDuration).ToMicroseconds());
+       });
+ }
+
+@@ -2136,6 +2170,11 @@ bool FFmpegVideoDecoder<LIBAV_VER>::GetVAAPISurfaceDescriptor(
+ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImageVAAPI(
+     int64_t aOffset, int64_t aPts, int64_t aDuration,
+     MediaDataDecoder::DecodedData& aResults) {
++  if (!mFrame->hw_frames_ctx) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_DECODE_ERR,
++                       RESULT_DETAIL("VAAPI frame missing hw_frames_ctx"));
++  }
++
+   VADRMPRIMESurfaceDescriptor vaDesc;
+   if (!GetVAAPISurfaceDescriptor(&vaDesc)) {
+     return MediaResult(
+@@ -2148,7 +2187,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImageVAAPI(
+   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+   if (!mVideoFramePool) {
+     AVHWFramesContext* context =
+-        (AVHWFramesContext*)mCodecContext->hw_frames_ctx->data;
++        (AVHWFramesContext*)mFrame->hw_frames_ctx->data;
+     mVideoFramePool =
+         MakeUnique<VideoFramePool<LIBAV_VER>>(context->initial_pool_size);
+   }
+@@ -2192,6 +2231,31 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImageVAAPI(
+   return NS_OK;
+ }
+
++MediaResult FFmpegVideoDecoder<LIBAV_VER>::ExportDeferredVAAPIFrame(
++    MediaDataDecoder::DecodedData& aResults) {
++  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
++  if (!mDeferredVAAPIInput) {
++    return NS_OK;
++  }
++
++  const auto input = mDeferredVAAPIInput.extract();
++  // The existing image and profiling paths read mFrame. Restore the receive
++  // slot afterwards even if export fails.
++  std::swap(mFrame, mDeferredVAAPIFrame);
++  auto restoreFrame = MakeScopeExit([&] {
++    mLib->av_frame_unref(mFrame);
++    std::swap(mFrame, mDeferredVAAPIFrame);
++  });
++  MediaResult rv = CreateImageVAAPI(input.mOffset, GetFramePts(mFrame),
++                                    Duration(mFrame), aResults);
++  if (NS_FAILED(rv)) {
++    mVideoFramePool = nullptr;
++    return rv;
++  }
++  RecordFrame(input.mStart, input.mDuration, aResults.LastElement());
++  return NS_OK;
++}
++
+ #  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+
+ static void FillDRMDescriptorYUVSingleObject(
+@@ -2467,6 +2531,12 @@ FFmpegVideoDecoder<LIBAV_VER>::ProcessFlush() {
+   mDurationMap.Clear();
+ #endif
+ #if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++  if (mDeferredVAAPIInput) {
++    FFMPEG_LOG("  MMGA VA-API flush pending pts={}",
++               GetFramePts(mDeferredVAAPIFrame));
++  }
++  mDeferredVAAPIInput.reset();
++  mLib->av_frame_free(&mDeferredVAAPIFrame);
+   if (mVideoFramePool) {
+     mVideoFramePool->FlushFFmpegFrames();
+   }
+@@ -2557,6 +2627,8 @@ void FFmpegVideoDecoder<LIBAV_VER>::ProcessShutdown() {
+ #endif
+
+ #if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++  mDeferredVAAPIInput.reset();
++  mLib->av_frame_free(&mDeferredVAAPIFrame);
+   mVideoFramePool = nullptr;
+ #endif
+   // Shutdown order for Vulkan hw decode:
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+index 73bb4f4..5e4b691 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+@@ -267,6 +267,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
+
+   MediaResult CreateImageVAAPI(int64_t aOffset, int64_t aPts, int64_t aDuration,
+                                MediaDataDecoder::DecodedData& aResults);
++  MediaResult ExportDeferredVAAPIFrame(MediaDataDecoder::DecodedData& aResults);
+   MediaResult CreateImageV4L2(int64_t aOffset, int64_t aPts, int64_t aDuration,
+                               MediaDataDecoder::DecodedData& aResults);
+ #  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+@@ -298,6 +299,14 @@ class FFmpegVideoDecoder<LIBAV_VER>
+   bool mUploadSWDecodeToDMABuf = false;
+   VADisplay mDisplay = nullptr;
+   UniquePtr<VideoFramePool<LIBAV_VER>> mVideoFramePool;
++  struct DeferredVAAPIInput {
++    int64_t mOffset;
++    media::TimeUnit mStart;
++    media::TimeUnit mDuration;
++  };
++  bool mDeferVAAPIExport = false;
++  AVFrame* mDeferredVAAPIFrame = nullptr;
++  Maybe<DeferredVAAPIInput> mDeferredVAAPIInput;
+   static nsTArray<AVCodecID> mAcceleratedFormats;
+ #endif
+
+@@ -416,7 +425,8 @@ class FFmpegVideoDecoder<LIBAV_VER>
+   const bool mLowLatency;
+   const Maybe<TrackingId> mTrackingId;
+
+-  void RecordFrame(const MediaRawData* aSample, const MediaData* aData);
++  void RecordFrame(const media::TimeUnit& aStart,
++                   const media::TimeUnit& aDuration, const MediaData* aData);
+
+   PerformanceRecorderMulti<DecodeStage> mPerformanceRecorder;
+
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
+index 2902770..f19aae8 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
+@@ -81,11 +81,13 @@ void VideoFrameSurface<LIBAV_VER>::LockVAAPIData(
+   mLib = aLib;
+   mHoldByFFmpeg = true;
+
+-  // V4L2 frames don't have hw_frames_ctx because the v4l2-wrapper codecs
+-  // don't actually use hwaccel.  In this case we don't need to add a
+-  // HW frame context reference
+-  if (aAVCodecContext->hw_frames_ctx) {
+-    mAVHWFrameContext = aLib->av_buffer_ref(aAVCodecContext->hw_frames_ctx);
++  // A deferred VA-API frame can predate a codec reconfiguration. Keep its
++  // original surface pool alive even if the codec now uses another one.
++  AVBufferRef* framesContext = aAVFrame->format == AV_PIX_FMT_VAAPI
++                                   ? aAVFrame->hw_frames_ctx
++                                   : aAVCodecContext->hw_frames_ctx;
++  if (framesContext) {
++    mAVHWFrameContext = aLib->av_buffer_ref(framesContext);
+     mHWAVBuffer = aLib->av_buffer_ref(aAVFrame->buf[0]);
+     DMABUF_LOG(
+         "VideoFrameSurface: VAAPI locking dmabuf surface UID {} FFMPEG ID "

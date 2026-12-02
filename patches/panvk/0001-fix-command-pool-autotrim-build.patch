@@ -1,0 +1,63 @@
+SPDX-License-Identifier: MIT
+
+panvk: Match auto-trim to the command pool's five BO pools
+
+The g615-v11-csf stack applies csf-v11 226 and 231 without the JM-v7
+geometry emulation work that adds gs_bo_pool. Match the existing pool
+initialization and cleanup, and share the count with the hysteresis arrays.
+
+--- a/src/panfrost/vulkan/panvk_cmd_pool.c
++++ b/src/panfrost/vulkan/panvk_cmd_pool.c
+@@ -78,8 +78,8 @@
+ }
+
+ /* csf-v11 220: vkResetCommandPool(RELEASE_RESOURCES) and
+- * vkTrimCommandPool free the pool's BO free lists (desc, varying, TLS, CS,
+- * GS slabs) and the cached push sets. Before, the free lists only grew.
++ * vkTrimCommandPool free the pool's BO free lists (desc, varying, TLS and
++ * CS slabs) and the cached push sets. Before, the free lists only grew.
+  */
+ static bool
+ panvk_cmd_pool_trim_enabled(void)
+@@ -127,8 +127,6 @@
+    return v && pan_arch(pdev->kmod.dev->props.gpu_id) >= 10;
+ }
+
+-#define PANVK_CMD_POOL_BO_POOLS 6
+-
+ /* csf-v11 231: 226 kept only what the last reset gave back (+25%), so a pool
+  * whose recordings vary in size freed BOs at a light reset and allocated
+  * them again at the next heavy one: 656k BOs / 41.9 GB in 6 min of
+@@ -154,9 +152,8 @@
+    out[0] = &pool->cs_bo_pool;
+    out[1] = &pool->desc_bo_pool;
+    out[2] = &pool->varying_bo_pool;
+-   out[3] = &pool->gs_bo_pool;
+-   out[4] = &pool->tls_bo_pool;
+-   out[5] = &pool->tls_big_bo_pool;
++   out[3] = &pool->tls_bo_pool;
++   out[4] = &pool->tls_big_bo_pool;
+ }
+
+ static void
+--- a/src/panfrost/vulkan/panvk_cmd_pool.h
++++ b/src/panfrost/vulkan/panvk_cmd_pool.h
+@@ -9,6 +9,8 @@
+ #include "vk_command_pool.h"
+
+ #include "panvk_mempool.h"
++
++#define PANVK_CMD_POOL_BO_POOLS 5
+
+ struct panvk_cmd_pool {
+    struct vk_command_pool vk;
+@@ -22,7 +24,8 @@
+     * each free list got back at one reset, in this window of resets and the
+     * previous one. */
+    struct {
+-      uint32_t cur[6], prev[6];
++      uint32_t cur[PANVK_CMD_POOL_BO_POOLS];
++      uint32_t prev[PANVK_CMD_POOL_BO_POOLS];
+       uint32_t resets;
+    } autotrim;
+ };

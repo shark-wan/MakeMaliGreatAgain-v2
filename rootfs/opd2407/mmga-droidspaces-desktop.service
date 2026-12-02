@@ -1,0 +1,21 @@
+[Unit]
+Description=MMGA Plasma Wayland desktop for Droidspaces Anland
+ConditionPathExists=/run/droidspaces/container.config
+ConditionPathExists=/run/display.sock
+After=mmga-opd2407-card0.service systemd-user-sessions.service
+Wants=mmga-opd2407-card0.service
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+RuntimeDirectory=mmga-droidspaces-desktop
+RuntimeDirectoryMode=0755
+PrivateMounts=yes
+ExecStart=/usr/local/sbin/mmga-droidspaces-desktop
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

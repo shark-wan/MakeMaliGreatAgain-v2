@@ -1,0 +1,116 @@
+{
+  "pass": true,
+  "guest_pass": true,
+  "guest_evidence_copied": true,
+  "android_sessions": [
+    {
+      "kind": "decoder",
+      "mime": "video/avc",
+      "transport": "SHM",
+      "implementation": "c2.mtk.avc.decoder",
+      "units": 32,
+      "output": 30,
+      "shm": "abstract"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/hevc",
+      "transport": "SHM",
+      "implementation": "c2.mtk.hevc.decoder",
+      "units": 33,
+      "output": 30,
+      "shm": "abstract"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/x-vnd.on2.vp9",
+      "transport": "SHM",
+      "implementation": "c2.mtk.vp9.decoder",
+      "units": 30,
+      "output": 30,
+      "shm": "abstract"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/av01",
+      "transport": "SHM",
+      "implementation": "c2.mtk.av1.decoder",
+      "units": 30,
+      "output": 30,
+      "shm": "abstract"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/avc",
+      "transport": "SHM",
+      "implementation": "c2.mtk.avc.decoder",
+      "units": 32,
+      "output": 30,
+      "shm": "control"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/hevc",
+      "transport": "SHM",
+      "implementation": "c2.mtk.hevc.decoder",
+      "units": 33,
+      "output": 30,
+      "shm": "control"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/x-vnd.on2.vp9",
+      "transport": "SHM",
+      "implementation": "c2.mtk.vp9.decoder",
+      "units": 30,
+      "output": 30,
+      "shm": "control"
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/av01",
+      "transport": "SHM",
+      "implementation": "c2.mtk.av1.decoder",
+      "units": 30,
+      "output": 30,
+      "shm": "control"
+    },
+    {
+      "kind": "encoder",
+      "mime": "video/avc",
+      "transport": "inline",
+      "profile": 2,
+      "implementation": "c2.mtk.avc.encoder",
+      "units": 30,
+      "output": 30
+    },
+    {
+      "kind": "encoder",
+      "mime": "video/avc",
+      "transport": "inline",
+      "profile": 8,
+      "implementation": "c2.mtk.avc.encoder",
+      "units": 30,
+      "output": 30
+    },
+    {
+      "kind": "encoder",
+      "mime": "video/hevc",
+      "transport": "inline",
+      "profile": 1,
+      "implementation": "c2.mtk.hevc.encoder",
+      "units": 30,
+      "output": 30
+    },
+    {
+      "kind": "decoder",
+      "mime": "video/avc",
+      "transport": "SHM",
+      "implementation": "c2.mtk.avc.decoder",
+      "units": 32,
+      "output": 30,
+      "shm": "abstract"
+    }
+  ],
+  "android_pass": true
+}

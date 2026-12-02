@@ -1,0 +1,245 @@
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+index 7752f49..e86ebbe 100644
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -263,6 +263,7 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
+    if (!drv->surfaces)
+       goto error_surfaces;
+ 
++   list_inithead(&drv->contexts);
+    (void) mtx_init(&drv->mutex, mtx_plain);
+ 
+    ctx->pDriverData = (void *)drv;
+@@ -475,6 +476,8 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
+ 
+    mtx_lock(&drv->mutex);
+    *context_id = handle_table_add(drv->htab, context);
++   if (*context_id)
++      list_add(&context->link, &drv->contexts);
+    mtx_unlock(&drv->mutex);
+ 
+    if (create_decoder) {
+@@ -497,6 +500,48 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
+    return VA_STATUS_SUCCESS;
+ }
+ 
++/* Private ABI fetched through vaGetLibFunc on an initialized VA display. */
++VA_PUBLIC_API VAStatus mmgaVaDecodeEndOfStreamV1(VADisplay dpy, VAContextID context_id);
++
++VA_PUBLIC_API VAStatus
++mmgaVaDecodeEndOfStreamV1(VADisplay dpy, VAContextID context_id)
++{
++   VADisplayContextP display = dpy;
++   if (!display || display->vadpy_magic != VA_DISPLAY_MAGIC)
++      return VA_STATUS_ERROR_INVALID_DISPLAY;
++
++   VADriverContextP ctx = display->pDriverContext;
++   if (!ctx || !ctx->vtable || ctx->vtable->vaDestroyContext != vlVaDestroyContext ||
++       !ctx->pDriverData)
++      return VA_STATUS_ERROR_INVALID_DISPLAY;
++
++   vlVaDriver *drv = VL_VA_DRIVER(ctx);
++   VAStatus status = VA_STATUS_ERROR_INVALID_CONTEXT;
++   mtx_lock(&drv->mutex);
++   void *object = handle_table_get(drv->htab, context_id);
++   /* The shared handle table also contains surfaces, buffers and configs. */
++   vlVaContext *context;
++   LIST_FOR_EACH_ENTRY(context, &drv->contexts, link) {
++      if (context != object)
++         continue;
++      if (context->terminal_eos) {
++         status = context->terminal_status;
++      } else if (context->target_id) {
++         status = VA_STATUS_ERROR_OPERATION_FAILED;
++      } else if (tva_bridge_can_signal_eos(context->decoder)) {
++         context->terminal_eos = true;
++         status = tva_bridge_signal_eos(context->decoder) ?
++                  VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
++         context->terminal_status = status;
++      } else {
++         status = VA_STATUS_ERROR_UNIMPLEMENTED;
++      }
++      break;
++   }
++   mtx_unlock(&drv->mutex);
++   return status;
++}
++
+ VAStatus
+ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
+ {
+@@ -604,6 +649,7 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
+    FREE(context->desc.base.decrypt_key);
+    util_dynarray_fini(&context->bs.buffers);
+    util_dynarray_fini(&context->bs.sizes);
++   list_del(&context->link);
+    FREE(context);
+    handle_table_remove(drv->htab, context_id);
+    mtx_unlock(&drv->mutex);
+diff --git a/src/gallium/frontends/va/picture.c b/src/gallium/frontends/va/picture.c
+index 8226f68..c7fc85e 100644
+--- a/src/gallium/frontends/va/picture.c
++++ b/src/gallium/frontends/va/picture.c
+@@ -63,6 +63,10 @@ vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID rende
+       mtx_unlock(&drv->mutex);
+       return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
++   if (context->terminal_eos) {
++      mtx_unlock(&drv->mutex);
++      return VA_STATUS_ERROR_OPERATION_FAILED;
++   }
+ 
+    if (u_reduce_video_profile(context->templat.profile) == PIPE_VIDEO_FORMAT_MPEG12) {
+       context->desc.mpeg12.intra_matrix = NULL;
+diff --git a/src/gallium/frontends/va/tva_bridge.c b/src/gallium/frontends/va/tva_bridge.c
+index 3ace4c5..0d8926f 100644
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -592,6 +592,8 @@ struct tva_codec {
+     bool reader_started;
+     bool av1_drain_sent;
+     bool reorder_drain_sent;
++    bool drain_attempted; /* io_mutex */
++    int drain_status;
+ };
+ 
+ /* Locking contract for one codec instance
+@@ -636,6 +638,10 @@ tva_send_unit(struct tva_codec *c, const void *data, size_t len)
+       return TVA_ERR_STATE;
+    mtx_lock(&c->io_mutex);
+    ret = tva_session_send_unit(c->sess, data, len);
++   /* A client can continue after the heuristic drain. Its new input
++    * permits another drain at the next end of stream. */
++   if (ret == TVA_OK)
++      c->drain_attempted = false;
+    mtx_unlock(&c->io_mutex);
+    return ret;
+ }
+@@ -652,7 +658,12 @@ tva_send_drain(struct tva_codec *c)
+     * first; this helper must never be called while pend_mutex or av1_mutex is
+     * held. */
+    mtx_lock(&c->io_mutex);
+-   ret = tva_session_drain(c->sess);
++   if (!c->drain_attempted) {
++      c->drain_attempted = true;
++      c->drain_status = tva_session_drain(c->sess);
++      TVA_TRACE("drain sent status=%d", c->drain_status);
++   }
++   ret = c->drain_status;
+    mtx_unlock(&c->io_mutex);
+    return ret;
+ }
+@@ -4621,7 +4632,9 @@ tva_codec_fence_wait(struct pipe_video_codec *codec,
+                       p->unit_seq,
+                       (double)(now - wait_start_ns) / 1000000.0);
+             mtx_unlock(&c->pend_mutex);
+-            int drain_ret = tva_send_drain(c);
++            /* An explicit EOS can be flushing the same temporal unit. */
++            int drain_ret = tva_av1_flush_pending(c, true) ? TVA_ERR_STATE :
++                            tva_send_drain(c);
+             mtx_lock(&c->pend_mutex);
+             if (drain_ret != TVA_OK) {
+                 TVA_TRACE("AV1 terminal drain failed: %d", drain_ret);
+@@ -4836,6 +4849,36 @@ tva_codec_destroy(struct pipe_video_codec *codec)
+     FREE(c);
+ }
+ 
++bool
++tva_bridge_can_signal_eos(struct pipe_video_codec *codec)
++{
++    if (!codec || codec->destroy != tva_codec_destroy ||
++        codec->entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
++        return false;
++
++    struct tva_codec *c = tva_codec(codec);
++    enum pipe_video_format format = u_reduce_video_profile(codec->profile);
++    return c->sess && (format == PIPE_VIDEO_FORMAT_HEVC ||
++                       format == PIPE_VIDEO_FORMAT_AV1);
++}
++
++bool
++tva_bridge_signal_eos(struct pipe_video_codec *codec)
++{
++    struct tva_codec *c = tva_codec(codec);
++    if (tva_codec_is_broken(c))
++        return false;
++
++    TVA_TRACE("explicit EOS begin codec=%p", (void *)c);
++    if ((u_reduce_video_profile(codec->profile) == PIPE_VIDEO_FORMAT_AV1 &&
++         tva_av1_flush_pending(c, true)) || tva_send_drain(c) != TVA_OK) {
++        tva_mark_broken(c);
++        return false;
++    }
++    TVA_TRACE("explicit EOS queued codec=%p", (void *)c);
++    return true;
++}
++
+ void
+ tva_bridge_finish_decode(struct pipe_video_codec *codec)
+ {
+@@ -4864,7 +4907,7 @@ tva_bridge_finish_decode(struct pipe_video_codec *codec)
+      * after context destruction, so a reversible drain is safe here. Reader
+      * staging and all Gallium copies remain on their original threads. */
+     if (drain) {
+-        int drain_ret = tva_session_drain(c->sess);
++        int drain_ret = tva_send_drain(c);
+         if (drain_ret != TVA_OK) {
+         tva_mark_broken(c);
+         return;
+diff --git a/src/gallium/frontends/va/tva_bridge.h b/src/gallium/frontends/va/tva_bridge.h
+index daff3a0..038bcd6 100644
+--- a/src/gallium/frontends/va/tva_bridge.h
++++ b/src/gallium/frontends/va/tva_bridge.h
+@@ -47,6 +47,10 @@ bool tva_bridge_active(void);
+  * codec reference. Called on the application thread with drv->mutex held. */
+ void tva_bridge_finish_decode(struct pipe_video_codec *codec);
+ 
++/* Terminal HEVC/AV1 bridge drain. Called with the VA driver mutex held. */
++bool tva_bridge_can_signal_eos(struct pipe_video_codec *codec);
++bool tva_bridge_signal_eos(struct pipe_video_codec *codec);
++
+ /*
+  * Fill the underlying screen's NULL video capability hooks
+  * (get_video_param / is_video_format_supported) with the bridge's codec
+diff --git a/src/gallium/frontends/va/va_private.h b/src/gallium/frontends/va/va_private.h
+index 5bf65e4..47121c0 100644
+--- a/src/gallium/frontends/va/va_private.h
++++ b/src/gallium/frontends/va/va_private.h
+@@ -33,6 +33,7 @@
+ 
+ #include <va/va.h>
+ #include <va/va_backend.h>
++#include "util/list.h"
+ #include <va/va_backend_vpp.h>
+ #include <va/va_drmcommon.h>
+ 
+@@ -342,6 +343,7 @@ typedef struct {
+    struct pipe_context *pipe2;
+    struct handle_table *htab;
+    struct set *surfaces;
++   struct list_head contexts;
+    struct pipe_video_codec *proc;
+    mtx_t mutex;
+    char vendor_string[256];
+@@ -393,6 +395,9 @@ struct vlVaVP9EncPictureDesc {
+ };
+ 
+ typedef struct vlVaContext {
++   struct list_head link;
++   bool terminal_eos;
++   VAStatus terminal_status;
+    struct pipe_video_codec templat, *decoder;
+    struct pipe_video_buffer *target;
+    union {
+diff --git a/src/gallium/targets/va/va.sym.in b/src/gallium/targets/va/va.sym.in
+index cb54dc9..c533674 100644
+--- a/src/gallium/targets/va/va.sym.in
++++ b/src/gallium/targets/va/va.sym.in
+@@ -1,6 +1,7 @@
+ {
+ 	global:
+ 		__vaDriverInit_*_*;
++		mmgaVaDecodeEndOfStreamV1;
+ 
+ 		# Workaround for an LLVM warning with -simplifycfg-sink-common
+ 		# due to LLVM being initialized multiple times.

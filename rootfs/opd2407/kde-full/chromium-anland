@@ -1,0 +1,16 @@
+# Debian's Chromium wrapper sources this before consuming its arguments.
+if [ "${XDG_RUNTIME_DIR:-}" = /run/mmga-droidspaces-desktop/wayland ]; then
+    # The stock EGL path retries and exits on this Anland stack. The ANGLE
+    # Vulkan path needs a Chromium build that can initialize PanVK in seccomp.
+    mmga_chromium_software=1
+    for mmga_chromium_arg do
+        case "$mmga_chromium_arg" in
+            --) break ;;
+            --use-gl=*|--use-angle=*) mmga_chromium_software=0; break ;;
+        esac
+    done
+    if [ "$mmga_chromium_software" = 1 ]; then
+        CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-gpu"
+    fi
+    unset mmga_chromium_software mmga_chromium_arg
+fi

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Fcitx 5 Xwayland integration
+Name[zh_CN]=Fcitx 5 Xwayland 集成
+Exec=/usr/local/libexec/mmga-fcitx-xwayland
+OnlyShowIn=KDE;
+NoDisplay=true

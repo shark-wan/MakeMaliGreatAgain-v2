@@ -1,0 +1,42 @@
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -3064,6 +3064,8 @@
+  * its waits.  PANVK_KBASE_GPU_SEMAPHORE_WAITS=0 restores the CPU waits. */
+ DEBUG_GET_ONCE_BOOL_OPTION(kbase_gpu_semaphore_waits,
+                            "PANVK_KBASE_GPU_SEMAPHORE_WAITS", true)
++DEBUG_GET_ONCE_BOOL_OPTION(kbase_force_wait_cache_flush,
++                           "PANVK_KBASE_FORCE_WAIT_CACHE_FLUSH", false)
+ 
+ static bool
+ kbase_gpu_waits_disabled(void)
+@@ -3107,6 +3109,7 @@
+    struct panvk_device *dev = submit->dev;
+    struct panvk_gpu_queue *queue = submit->queue;
+    VkResult result;
++   bool waited_on_cpu = false;
+ 
+    // struct pandecode_context *decode_ctx = submit->dev->debug.decode_ctx;
+    // const struct pan_kmod_dev_props *props =
+@@ -3150,8 +3153,13 @@
+                             VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+       if (result != VK_SUCCESS)
+          return result;
++      waited_on_cpu = true;
+    }
+ 
++   /* Diagnostic: test whether the flush ID captured before the external
++    * wait permits an incorrect cache-flush skip on the consuming queue. */
++   bool force_flush = waited_on_cpu && debug_get_option_kbase_force_wait_cache_flush();
++
+    reset_trace_bufs(queue);
+ 
+    /* Flush pending synchronization requests before submitting the job, to
+@@ -3168,7 +3176,7 @@
+       result = kbase_subqueue_emit_job(queue, qsubmit->queue_index,
+                                        qsubmit->stream_addr,
+                                        qsubmit->stream_size,
+-                                       qsubmit->latest_flush,
++                                       force_flush ? 0 : qsubmit->latest_flush,
+                                        submit->phys_dev->kmod.dev->props.gpu_id,
+                                        queue->kbase_gpu_waits[qsubmit->queue_index]);
+       if (result != VK_SUCCESS)

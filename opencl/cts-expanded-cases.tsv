@@ -1,0 +1,16 @@
+# executable	case	gate
+test_printf	int	required
+test_kernel_image_methods	2D	required
+test_atomics	atomic_add	required
+test_subgroups	work_item_functions_core	required
+test_api	get_kernel_arg_info	required
+test_buffers	sub_buffers_read_write	required
+test_buffers	buffer_fill_int	required
+test_compiler	opencl_c_versions	required
+test_compiler	unload_compile_unload_link	required
+test_events	waitlists	required
+test_events	userevents	required
+test_profiling	write_array_int	required
+test_mem_host_flags	mem_host_read_only_buffer	required
+test_mem_host_flags	mem_host_no_access_subbuffer	required
+test_device_timer	device_and_host_timers	optional

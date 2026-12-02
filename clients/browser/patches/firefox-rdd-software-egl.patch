@@ -1,0 +1,260 @@
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
+index 2902770..4f334ab
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoFramePool.cpp
+@@ -11,6 +11,8 @@
+ #include "mozilla/gfx/gfxVars.h"
+ #include "mozilla/widget/DMABufDevice.h"
+ #include "mozilla/widget/va_drmcommon.h"
++#include "nsXULAppAPI.h"
++#include "prenv.h"
+ 
+ // DMABufLibWrapper defines its own version of this which collides with the
+ // official version in drm_fourcc.h
+@@ -321,7 +323,15 @@ VideoFramePool<LIBAV_VER>::GetVideoFrameSurface(
+ 
+   MutexAutoLock lock(mSurfaceLock);
+ 
+-  bool copySurface = mTextureCopyWorks && ShouldCopySurface();
++  static const bool softwareEgl = [] {
++    const char* enabled = PR_GetEnv("MOZ_MMGA_RDD_SOFTWARE_EGL_CHILD");
++    return XRE_IsRDDProcess() && enabled &&
++           nsDependentCString(enabled).EqualsLiteral("1");
++  }();
++
++  // Exercise the exported dmabuf itself and avoid the snapshot blit path
++  // during this diagnostic.
++  bool copySurface = !softwareEgl && mTextureCopyWorks && ShouldCopySurface();
+ 
+   VASurfaceID ffmpegSurfaceID = (uintptr_t)aAVFrame->data[3];
+   MOZ_DIAGNOSTIC_ASSERT(ffmpegSurfaceID != sInvalidFFMPEGSurfaceID,
+@@ -353,7 +363,7 @@ VideoFramePool<LIBAV_VER>::GetVideoFrameSurface(
+   }
+ 
+   if (MOZ_UNLIKELY(!mTextureCreationWorks)) {
+-    mTextureCreationWorks = Some(surface->VerifyTextureCreation());
++    mTextureCreationWorks = Some(surface->VerifyTextureCreation(softwareEgl));
+     if (!*mTextureCreationWorks) {
+       DMABUF_LOG("  failed to create texture over DMABuf memory!");
+       return nullptr;
+diff --git a/ipc/glue/GeckoChildProcessHost.cpp b/ipc/glue/GeckoChildProcessHost.cpp
+index 4ce8149..b883265
+--- a/ipc/glue/GeckoChildProcessHost.cpp
++++ b/ipc/glue/GeckoChildProcessHost.cpp
+@@ -115,6 +115,13 @@ using mozilla::StaticMutexAutoLock;
+ #  include "mozilla/ipc/ForkServiceChild.h"
+ #endif
+ 
++#if defined(MOZ_WIDGET_GTK) && defined(__aarch64__) && \
++    defined(MOZ_ENABLE_VAAPI) && !defined(MOZ_ENABLE_V4L2)
++#  define MMGA_RDD_SOFTWARE_EGL
++static constexpr char kMmgaRddSoftwareEglChild[] =
++    "MOZ_MMGA_RDD_SOFTWARE_EGL_CHILD";
++#endif
++
+ static bool ShouldHaveDirectoryService() {
+   return GeckoProcessType_Default == XRE_GetProcessType();
+ }
+@@ -1181,6 +1188,32 @@ Result<Ok, LaunchError> LinuxProcessLauncher::DoSetup() {
+     mLaunchOptions->env_map["NO_AT_BRIDGE"] = "1";
+   }
+ 
++#  ifdef MMGA_RDD_SOFTWARE_EGL
++  const char* softwareEgl = PR_GetEnv("MOZ_MMGA_RDD_SOFTWARE_EGL");
++  if (mProcessType == GeckoProcessType_RDD && softwareEgl &&
++      nsDependentCString(softwareEgl).EqualsLiteral("1")) {
++    auto& env = mLaunchOptions->env_map;
++    // Resolve Mesa and GBM to the Debian libraries before the Zink prefix.
++    nsAutoCString libraryPath("/usr/lib/aarch64-linux-gnu");
++    auto oldPath = env.find("LD_LIBRARY_PATH");
++    if (oldPath != env.end() && !oldPath->second.empty()) {
++      libraryPath.Append(':');
++      libraryPath.Append(oldPath->second.c_str());
++    }
++    env["LD_LIBRARY_PATH"] = libraryPath.get();
++    env["LIBGL_ALWAYS_SOFTWARE"] = "1";
++    env["LIBGL_KOPPER_DISABLE"] = "1";
++    env["MESA_LOADER_DRIVER_OVERRIDE"] = "swrast";
++    env["GALLIUM_DRIVER"] = "llvmpipe";
++    env["LIBGL_DRIVERS_PATH"] = "/usr/lib/aarch64-linux-gnu/dri";
++    env["GBM_BACKENDS_PATH"] = "/usr/lib/aarch64-linux-gnu/gbm";
++    env["__EGL_VENDOR_LIBRARY_FILENAMES"] =
++        "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
++    env["MESA_SHADER_CACHE_DISABLE"] = "1";
++    env[kMmgaRddSoftwareEglChild] = "1";
++  }
++#  endif
++
+   return Ok();
+ }
+ #endif  // MOZ_WIDGET_GTK
+@@ -1343,7 +1376,14 @@ RefPtr<ProcessLaunchPromise> AndroidProcessLauncher::DoLaunch() {
+ RefPtr<ProcessLaunchPromise> PosixProcessLauncher::DoLaunch() {
+   Result<Ok, LaunchError> result = Err(LaunchError{"Launch not attempted"});
+ #  ifdef MOZ_ENABLE_FORKSERVER
+-  if (mProcessType != GeckoProcessType_ForkServer && ForkServiceChild::Get()) {
++  bool useForkServer = mProcessType != GeckoProcessType_ForkServer;
++#    ifdef MMGA_RDD_SOFTWARE_EGL
++  // The ELF loader reads LD_LIBRARY_PATH at exec, before a forkserver child
++  // can apply its environment.
++  useForkServer =
++      useForkServer && !mLaunchOptions->env_map.contains(kMmgaRddSoftwareEglChild);
++#    endif
++  if (useForkServer && ForkServiceChild::Get()) {
+     result = ForkServiceChild::Get()->SendForkNewSubprocess(
+         std::move(mChildArgs), std::move(*mLaunchOptions), &mResults.mHandle);
+   } else
+diff --git a/widget/gtk/DMABufSurface.cpp b/widget/gtk/DMABufSurface.cpp
+index 4f88f0c..5aa9126
+--- a/widget/gtk/DMABufSurface.cpp
++++ b/widget/gtk/DMABufSurface.cpp
+@@ -136,6 +136,7 @@ static const std::string FormatEGLError(EGLint err) {
+ }
+ 
+ constinit static RefPtr<GLContext> sSnapshotContext;
++constinit static RefPtr<GLContext> sSoftwareSnapshotContext;
+ static StaticMutex sSnapshotContextMutex MOZ_UNANNOTATED;
+ MOZ_RUNINIT static Atomic<int> gNewSurfaceUID(getpid());
+ /* Memory reporter stuff */
+@@ -216,23 +217,28 @@ void DMABufSurface::InitMemoryReporting() {
+ // We should release all resources allocated by SnapshotGLContext before
+ // ReturnSnapshotGLContext() call. Otherwise DMABufSurface references
+ // SnapshotGLContext and may colide with other SnapshotGLContext operations.
+-RefPtr<GLContext> DMABufSurface::ClaimSnapshotGLContext() {
+-  if (!sSnapshotContext) {
+-    nsCString discardFailureId;
+-    sSnapshotContext = GLContextProvider::CreateHeadless({}, &discardFailureId);
+-    if (!sSnapshotContext) {
+-      LOGDMABUFS(
+-          "ClaimSnapshotGLContext: Failed to create snapshot GLContext.");
++RefPtr<GLContext> DMABufSurface::ClaimSnapshotGLContext(bool aSoftwareEgl) {
++  auto& context = aSoftwareEgl ? sSoftwareSnapshotContext : sSnapshotContext;
++  if (!context) {
++    nsCString failureId;
++    GLContextCreateDesc desc;
++    if (aSoftwareEgl) {
++      desc.flags = CreateContextFlags::FORBID_HARDWARE;
++    }
++    context = GLContextProvider::CreateHeadless(desc, &failureId);
++    if (!context) {
++      LOGDMABUFS("ClaimSnapshotGLContext: %s EGL context failed (%s)",
++                 aSoftwareEgl ? "software" : "default", failureId.get());
+       return nullptr;
+     }
+-    sSnapshotContext->mOwningThreadId = Nothing();  // No singular owner.
++    context->mOwningThreadId = Nothing();  // No singular owner.
+   }
+-  if (!sSnapshotContext->MakeCurrent()) {
++  if (!context->MakeCurrent()) {
+     gfxCriticalNote
+         << "ClaimSnapshotGLContext: Failed to make GLContext current";
+     return nullptr;
+   }
+-  return sSnapshotContext;
++  return context;
+ }
+ 
+ void DMABufSurface::ReturnSnapshotGLContext(RefPtr<GLContext> aGLContext) {
+@@ -252,6 +258,7 @@ void DMABufSurface::ReleaseSnapshotGLContext() {
+   {
+     StaticMutexAutoLock lock(sSnapshotContextMutex);
+     sSnapshotContext = nullptr;
++    sSoftwareSnapshotContext = nullptr;
+   }
+   gl::GLContextProvider::Shutdown();
+ }
+@@ -2163,6 +2170,11 @@ bool DMABufSurfaceYUV::Serialize(
+ }
+ 
+ bool DMABufSurfaceYUV::CreateTexture(GLContext* aGLContext, int aPlane) {
++  return CreateTexture(aGLContext, aPlane, false);
++}
++
++bool DMABufSurfaceYUV::CreateTexture(GLContext* aGLContext, int aPlane,
++                                     bool aRequireExactImport) {
+   if (mTexture[aPlane]) {
+     MOZ_DIAGNOSTIC_ASSERT(aGLContext);
+     MOZ_DIAGNOSTIC_ASSERT(mGL == aGLContext);
+@@ -2190,7 +2202,7 @@ bool DMABufSurfaceYUV::CreateTexture(GLContext* aGLContext, int aPlane) {
+   const auto& gle = gl::GLContextEGL::Cast(aGLContext);
+   const auto& egl = gle->mEgl;
+ 
+-  if ((aPlane == 1) &&
++  if (!aRequireExactImport && (aPlane == 1) &&
+       ((GetFOURCCFormat() == VA_FOURCC_NV12) ||
+        (GetFOURCCFormat() == VA_FOURCC_P010) ||
+        (GetFOURCCFormat() == VA_FOURCC_P016)) &&
+@@ -2289,6 +2301,12 @@ bool DMABufSurfaceYUV::CreateTexture(GLContext* aGLContext, int aPlane) {
+     return true;
+   }
+ 
++  if (aRequireExactImport) {
++    LOGDMABUF("  Plane %d: exact EGLImageTargetTexture2D failed glErr=0x%x",
++              aPlane, glErr);
++    return false;
++  }
++
+   if (mBufferModifiers[aPlane] == DRM_FORMAT_MOD_LINEAR &&
+       GetFOURCCFormat() == VA_FOURCC_NV12 &&
+       CreateTextureViaCopyYUV(aGLContext, aPlane)) {
+@@ -2424,18 +2442,25 @@ void DMABufSurfaceYUV::ReleaseTextures() {
+   mGL = nullptr;
+ }
+ 
+-bool DMABufSurfaceYUV::VerifyTextureCreation() {
++bool DMABufSurfaceYUV::VerifyTextureCreation(bool aSoftwareEgl) {
+   LOGDMABUF("DMABufSurfaceYUV::VerifyTextureCreation() UID %d", mUID);
+ 
+   StaticMutexAutoLock lock(sSnapshotContextMutex);
+-  RefPtr<GLContext> context = ClaimSnapshotGLContext();
++  RefPtr<GLContext> context = ClaimSnapshotGLContext(aSoftwareEgl);
++  if (!context) {
++    return false;
++  }
++  if (aSoftwareEgl) {
++    LOGDMABUF("  RDD VA-API software EGL renderer: %s",
++              context->RendererString().get());
++  }
+   auto release = MakeScopeExit([&] {
+     ReleaseTextures();
+     ReturnSnapshotGLContext(context);
+   });
+ 
+   for (int i = 0; i < mBufferPlaneCount; i++) {
+-    if (!CreateTexture(context, i)) {
++    if (!CreateTexture(context, i, aSoftwareEgl)) {
+       LOGDMABUF("  failed to create EGL image!");
+       return false;
+     }
+diff --git a/widget/gtk/DMABufSurface.h b/widget/gtk/DMABufSurface.h
+index 86e6127..8655b08
+--- a/widget/gtk/DMABufSurface.h
++++ b/widget/gtk/DMABufSurface.h
+@@ -255,7 +255,8 @@ class DMABufSurface {
+  protected:
+   virtual bool Create(const mozilla::layers::SurfaceDescriptor& aDesc) = 0;
+ 
+-  static RefPtr<mozilla::gl::GLContext> ClaimSnapshotGLContext();
++  static RefPtr<mozilla::gl::GLContext> ClaimSnapshotGLContext(
++      bool aSoftwareEgl = false);
+   static void ReturnSnapshotGLContext(
+       RefPtr<mozilla::gl::GLContext> aGLContext);
+ 
+@@ -495,7 +496,7 @@ class DMABufSurfaceYUV final : public DMABufSurface {
+                      int aHeight, bool aCopy);
+   bool UpdateYUVData(const mozilla::layers::PlanarYCbCrData& aData,
+                      mozilla::gfx::SurfaceFormat aImageFormat);
+-  bool VerifyTextureCreation();
++  bool VerifyTextureCreation(bool aSoftwareEgl = false);
+ 
+ #ifdef MOZ_WAYLAND
+   wl_buffer* CreateWlBuffer() override;
+@@ -508,6 +509,8 @@ class DMABufSurfaceYUV final : public DMABufSurface {
+  private:
+   ~DMABufSurfaceYUV();
+ 
++  bool CreateTexture(mozilla::gl::GLContext* aGLContext, int aPlane,
++                     bool aRequireExactImport);
+   bool Create(const mozilla::layers::SurfaceDescriptor& aDesc) override;
+   bool CreateYUVPlane(mozilla::gl::GLContext* aGLContext, int aPlane,
+                       mozilla::widget::DRMFormat* aFormat = nullptr);

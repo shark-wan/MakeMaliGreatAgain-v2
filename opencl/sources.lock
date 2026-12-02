@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "resolvedOn": "2026-11-28",
+  "runtime": {
+    "name": "clvk",
+    "repository": "https://github.com/kpet/clvk.git",
+    "commit": "d73cb4bd452f1f1f0aefb953a813349d3c5f18e5",
+    "branchAtResolution": "main",
+    "commitDate": "2026-11-20T17:38:11Z",
+    "license": "Apache-2.0"
+  },
+  "compiler": {
+    "name": "clspv",
+    "repository": "https://github.com/google/clspv.git",
+    "commit": "74e0267332413fc55235658bc51b4b8218e9fdee",
+    "selection": "Exact clvk submodule revision; do not mix an independently moving clspv branch into this runtime build.",
+    "license": "Apache-2.0"
+  },
+  "reviewedStandaloneClspvHead": {
+    "commit": "386295400d012b8cc4697d4e83190e67ab87d168",
+    "commitDate": "2026-11-27T02:29:23+05:30",
+    "useForBuild": false,
+    "reason": "The clvk source commit pins its own compatible clspv submodule revision."
+  },
+  "clvkSubmodules": {
+    "OpenCL-Headers": {
+      "repository": "https://github.com/KhronosGroup/OpenCL-Headers.git",
+      "commit": "82f60316cc142e7b21dc1d8983b26de18858fbd9"
+    },
+    "SPIRV-Headers": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+      "commit": "50184103b19027f5c7080060712d6a9470cf59ee"
+    },
+    "SPIRV-LLVM-Translator": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git",
+      "commit": "708f93118262f4df5ccc8ef2a840380b3459bcf3"
+    },
+    "SPIRV-Tools": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-Tools.git",
+      "commit": "8903ea3e94370b9341cfe7c95a8274b3ae783b1b"
+    },
+    "clspv": {
+      "repository": "https://github.com/google/clspv.git",
+      "commit": "74e0267332413fc55235658bc51b4b8218e9fdee"
+    }
+  },
+  "clspvBuildDependencies": {
+    "llvmProject": {
+      "repository": "https://github.com/llvm/llvm-project.git",
+      "commit": "944a108b0ade4cb4e1e520a460c94d6178d84e8d",
+      "source": "clspv deps.json; includes LLVM, Clang, and libclc"
+    },
+    "SPIRV-Headers": "Use the clvk-pinned submodule above when building clspv in-tree.",
+    "SPIRV-Tools": "Use the clvk-pinned submodule above when building clspv in-tree."
+  },
+  "buildDependencies": {
+    "vulkanHeaders": {
+      "repository": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+      "tag": "v1.4.329",
+      "commit": "33d7f512583b8de44d1b6384aa1cf482f92e53e9",
+      "reason": "The pinned clvk source uses VK_KHR_shader_fma declarations absent from Debian 13's Vulkan-Headers 1.4.309."
+    }
+  }
+}

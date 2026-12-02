@@ -1,0 +1,71 @@
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -96,6 +96,7 @@
+ #include "vl/vl_winsys.h"
+
+ #include "tva_client.h"
++#include "tva_copy_plane.h"
+ #include "tva_protocol.h"
+ #include "av1_bitstream.h"
+
+@@ -1560,13 +1561,7 @@
+    }
+
+    uint8_t *dst = map + delta;
+-   if (dst_stride == src_stride) {
+-      memcpy(dst, data, row_bytes * h);
+-   } else {
+-      for (unsigned y = 0; y < h; y++)
+-         memcpy(dst + (size_t)y * dst_stride,
+-                data + (size_t)y * src_stride, row_bytes);
+-   }
++   tva_copy_plane_rows(dst, dst_stride, data, src_stride, row_bytes, h);
+
+    if (synced) {
+       sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+@@ -1709,17 +1704,8 @@
+ #endif
+             return false;
+         }
+-        /* Bridge surfaces are linear and normally preserve the daemon's
+-         * pitch.  Collapse the row loop to one transfer in that common case;
+-         * AV1 at 1080p otherwise performs more than 1,600 tiny memcpys per
+-         * frame (and quickly becomes CPU-bound at 60 fps). */
+-        if (transfer->stride == stride) {
+-            memcpy(dst, data, (size_t)row_bytes * h);
+-        } else {
+-            for (unsigned y = 0; y < h; y++)
+-                memcpy(dst + (size_t)y * transfer->stride,
+-                       data + (size_t)y * stride, row_bytes);
+-        }
++        tva_copy_plane_rows(dst, transfer->stride, data, stride,
++                            row_bytes, h);
+         pipe->texture_unmap(pipe, transfer);
+ #ifndef _WIN32
+         tva_dmabuf_write_end(sync_fd);
+--- /dev/null
++++ b/src/gallium/frontends/va/tva_copy_plane.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef TVA_COPY_PLANE_H
++#define TVA_COPY_PLANE_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++static inline void
++tva_copy_plane_rows(uint8_t *dst, size_t dst_stride, const uint8_t *src,
++                    size_t src_stride, size_t row_bytes, unsigned rows)
++{
++   /* Padding can be present even when the pitches match. */
++   if (dst_stride == row_bytes && src_stride == row_bytes) {
++      memcpy(dst, src, row_bytes * rows);
++      return;
++   }
++
++   for (unsigned row = 0; row < rows; ++row)
++      memcpy(dst + row * dst_stride, src + row * src_stride, row_bytes);
++}
++
++#endif

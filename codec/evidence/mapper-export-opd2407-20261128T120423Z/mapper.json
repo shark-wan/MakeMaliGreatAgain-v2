@@ -1,0 +1,144 @@
+{
+  "export-rgba-render": {
+    "fourcc": "AB24",
+    "modifier": "0x0800000000000351",
+    "allocation_size": 8986624,
+    "plane_layouts": [
+      {
+        "offset_bytes": 0,
+        "sample_bits": 32,
+        "stride_bytes": 7680,
+        "width_samples": 1920,
+        "height_samples": 1152,
+        "size_bytes": 8986624,
+        "horizontal_subsampling": 1,
+        "vertical_subsampling": 1,
+        "components": [
+          {
+            "type": 1024,
+            "offset_bits": 0,
+            "size_bits": 8
+          },
+          {
+            "type": 2048,
+            "offset_bits": 8,
+            "size_bits": 8
+          },
+          {
+            "type": 4096,
+            "offset_bits": 16,
+            "size_bits": 8
+          },
+          {
+            "type": 1073741824,
+            "offset_bits": 24,
+            "size_bits": 8
+          }
+        ]
+      }
+    ]
+  },
+  "export-rgba-render-cpu": {
+    "fourcc": "AB24",
+    "modifier": "0x0000000000000000",
+    "allocation_size": 8294400,
+    "plane_layouts": [
+      {
+        "offset_bytes": 0,
+        "sample_bits": 32,
+        "stride_bytes": 7680,
+        "width_samples": 1920,
+        "height_samples": 1080,
+        "size_bytes": 8294400,
+        "horizontal_subsampling": 1,
+        "vertical_subsampling": 1,
+        "components": [
+          {
+            "type": 1024,
+            "offset_bits": 0,
+            "size_bits": 8
+          },
+          {
+            "type": 2048,
+            "offset_bits": 8,
+            "size_bits": 8
+          },
+          {
+            "type": 4096,
+            "offset_bits": 16,
+            "size_bits": 8
+          },
+          {
+            "type": 1073741824,
+            "offset_bits": 24,
+            "size_bits": 8
+          }
+        ]
+      }
+    ]
+  },
+  "export-yuv-sampled": {
+    "fourcc": "NV21",
+    "modifier": "0x0000000000000000",
+    "allocation_size": 3136320,
+    "plane_layouts": [
+      {
+        "offset_bytes": 0,
+        "sample_bits": 8,
+        "stride_bytes": 1920,
+        "width_samples": 1920,
+        "height_samples": 1080,
+        "size_bytes": 2073600,
+        "horizontal_subsampling": 1,
+        "vertical_subsampling": 1,
+        "components": [
+          {
+            "type": 1,
+            "offset_bits": 0,
+            "size_bits": 8
+          }
+        ]
+      },
+      {
+        "offset_bytes": 2073600,
+        "sample_bits": 16,
+        "stride_bytes": 1920,
+        "width_samples": 960,
+        "height_samples": 540,
+        "size_bytes": 1062720,
+        "horizontal_subsampling": 2,
+        "vertical_subsampling": 2,
+        "components": [
+          {
+            "type": 4,
+            "offset_bits": 0,
+            "size_bits": 8
+          },
+          {
+            "type": 2,
+            "offset_bits": 8,
+            "size_bits": 8
+          }
+        ]
+      }
+    ]
+  },
+  "export-yuv-render": {
+    "fourcc": "YU08",
+    "modifier": "0x0800000000000141",
+    "allocation_size": 3457024,
+    "plane_layouts": [
+      {
+        "offset_bytes": 0,
+        "sample_bits": 12,
+        "stride_bytes": 2880,
+        "width_samples": 1920,
+        "height_samples": 1152,
+        "size_bytes": 3457024,
+        "horizontal_subsampling": 1,
+        "vertical_subsampling": 1,
+        "components": []
+      }
+    ]
+  }
+}

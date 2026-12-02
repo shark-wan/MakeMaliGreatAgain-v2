@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+import contextlib
+import fcntl
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+BLOCK = Path("/sys/class/block")
+USB = Path("/sys/bus/usb/devices")
+NODES = Path("/run/mmga-usb-devices")
+MOUNTS = Path("/mnt/mmga-usb")
+STORAGE_NAME = re.compile(r"sd[a-z]+[0-9]*")
+# Keep the supported native and FUSE filesystem types explicit.
+FILESYSTEMS = {"vfat": "vfat", "exfat": "exfat", "ntfs": "ntfs-3g",
+               "ntfs3": "ntfs-3g", "ext4": "ext4"}
+
+
+def run(*args, check=True):
+    return subprocess.run(args, text=True, check=check, capture_output=True, timeout=20)
+
+
+def usb_storage(path):
+    try:
+        resolved = path.resolve(strict=True)
+        return any((parent / "busnum").is_file() and (parent / "devnum").is_file()
+                   and (parent / "subsystem").resolve().name == "usb"
+                   for parent in resolved.parents)
+    except (OSError, RuntimeError):
+        return False
+
+
+def partitions():
+    devices = []
+    for path in sorted(BLOCK.glob("sd*")):
+        if not STORAGE_NAME.fullmatch(path.name) or not usb_storage(path):
+            continue
+        mounted = os.path.ismount(MOUNTS / path.name)
+        if mounted or not any(path.glob(f"{path.name}[0-9]*/partition")):
+            devices.append({"name": path.name, "mounted": mounted})
+    return devices
+
+
+def root_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(f"Expected a root-owned directory: {path}")
+
+
+def create_device(path, file_type, number, mode, gid=0):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        os.mknod(path, file_type | mode, number)
+        os.chown(path, 0, gid, follow_symlinks=False)
+        os.chmod(path, mode)
+    else:
+        if stat.S_IFMT(info.st_mode) != file_type or info.st_rdev != number:
+            raise ValueError(f"Unexpected existing device node: {path}")
+
+
+def storage_mount(name):
+    node = NODES / name
+    directory = MOUNTS / name
+    path = BLOCK / name
+    if not usb_storage(path):
+        raise ValueError(f"Device is not connected through USB: {name}")
+    if os.path.ismount(directory):
+        return
+    major, minor = map(int, (path / "dev").read_text().strip().split(":"))
+    create_device(node, stat.S_IFBLK, os.makedev(major, minor), 0o600)
+    try:
+        fs = run("/usr/sbin/blkid", "-s", "TYPE", "-o", "value", str(node)).stdout.strip()
+        if fs not in FILESYSTEMS:
+            raise ValueError(f"Unsupported USB filesystem: {fs}")
+        directory.mkdir(mode=0o755, exist_ok=True)
+        root_directory(directory)
+        user = pwd.getpwnam("mmga")
+        options = "nodev,nosuid,noexec"
+        if fs != "ext4":
+            options += f",uid={user.pw_uid},gid={user.pw_gid},umask=007"
+        run("/usr/bin/mount", "-t", FILESYSTEMS[fs], "-o", options, str(node), str(directory))
+    except Exception:
+        node.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+        raise
+
+
+def storage_unmount(name):
+    directory = MOUNTS / name
+    if os.path.ismount(directory):
+        run("/usr/bin/umount", "--", str(directory))
+    with contextlib.suppress(FileNotFoundError):
+        directory.rmdir()
+    (NODES / name).unlink(missing_ok=True)
+
+
+def prepare_adb():
+    target = Path("/dev/bus/usb")
+    # Only create new nodes in the guest's own devtmpfs or tmpfs.
+    parent = next(directory for directory in (target, target.parent, Path("/dev")) if directory.exists())
+    mount = run("/usr/bin/findmnt", "-rn", "-o", "TARGET,FSTYPE", "-T",
+                str(parent)).stdout.split()
+    if mount not in (["/dev", "devtmpfs"], ["/dev", "tmpfs"]):
+        raise ValueError("USB node preparation requires a guest-local /dev.")
+    for directory in (target.parent, target):
+        directory.mkdir(mode=0o755, exist_ok=True)
+        root_directory(directory)
+    gid = grp.getgrnam("mmga").gr_gid
+    accessible = 0
+    for path in USB.glob("*:*"):
+        try:
+            codes = tuple((path / name).read_text().strip() for name in
+                          ("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"))
+            if codes != ("ff", "42", "01"):
+                continue
+            device = path.resolve(strict=True).parent
+            bus = int((device / "busnum").read_text())
+            number = int((device / "devnum").read_text())
+            major, minor = map(int, (device / "dev").read_text().split(":"))
+            if major != 189 or not 1 <= bus <= 999 or not 1 <= number <= 127:
+                continue
+            directory = target / f"{bus:03d}"
+            directory.mkdir(mode=0o755, exist_ok=True)
+            root_directory(directory)
+            if run("/usr/bin/findmnt", "-rn", "-o", "TARGET", "-T",
+                   str(directory)).stdout.strip() != "/dev":
+                raise ValueError(f"Skipping an externally mounted USB directory: {directory}")
+            node = directory / f"{number:03d}"
+            create_device(node, stat.S_IFCHR, os.makedev(major, minor), 0o660, gid)
+            # A guest devtmpfs can already have created the verified USB node.
+            os.chown(node, 0, gid, follow_symlinks=False)
+            os.chmod(node, 0o660)
+            accessible += 1
+        except FileNotFoundError:
+            # A device can disappear between sysfs reads.
+            continue
+    return accessible
+
+
+def setup():
+    for path in (NODES, MOUNTS):
+        path.mkdir(mode=0o755, exist_ok=True)
+        root_directory(path)
+    existing = run("/usr/bin/findmnt", "-rn", "--mountpoint", str(MOUNTS), check=False)
+    if existing.returncode == 1:
+        run("/usr/bin/mount", "--bind", str(MOUNTS), str(MOUNTS))
+    else:
+        existing.check_returncode()
+    # Carry later guest storage mounts from PID 1 into the desktop's slave namespace.
+    run("/usr/bin/mount", "--make-shared", str(MOUNTS))
+
+
+def request(command):
+    if command == "list":
+        return partitions()
+    if command == "adb":
+        return prepare_adb()
+    operation, _, name = command.partition(" ")
+    if operation not in ("mount", "unmount") or not STORAGE_NAME.fullmatch(name):
+        raise ValueError("Unsupported USB request.")
+    root_directory(NODES)
+    root_directory(MOUNTS)
+    with (NODES / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if operation == "mount":
+            storage_mount(name)
+        else:
+            storage_unmount(name)
+    return partitions()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["prepare"]:
+        setup()
+    else:
+        try:
+            message = sys.stdin.buffer.readline(128)
+            if not message.endswith(b"\n"):
+                raise ValueError("Invalid USB request.")
+            response = {"result": request(message.decode("ascii").rstrip("\n"))}
+        except subprocess.CalledProcessError as error:
+            response = {"error": error.stderr.strip() or str(error)}
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            response = {"error": str(error)}
+        print(json.dumps(response))

@@ -1,0 +1,14 @@
+diff --git a/src/gallium/frontends/va/decode.c b/src/gallium/frontends/va/decode.c
+--- a/src/gallium/frontends/va/decode.c
++++ b/src/gallium/frontends/va/decode.c
+@@ -50,6 +50,10 @@
+           * Termux:VA transport carries only 8-bit NV12. */
+          if (av1->bit_depth_idx != 0)
+             return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++         /* The bridge drops grain parameters and cannot populate the
++          * separate AV1 display target for a grain-applied picture. */
++         if (av1->film_grain_info.film_grain_info_fields.bits.apply_grain)
++            return VA_STATUS_ERROR_FLAG_NOT_SUPPORTED;
+       }
+       vaStatus = vlVaHandlePictureParameterBufferAV1(drv, context, buf);
+       break;

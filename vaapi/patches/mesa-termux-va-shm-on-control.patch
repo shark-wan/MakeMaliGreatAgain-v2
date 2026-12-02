@@ -1,0 +1,260 @@
+diff --git a/src/gallium/frontends/va/tva_client.c b/src/gallium/frontends/va/tva_client.c
+index e1c0da9..56acaad 100644
+--- a/src/gallium/frontends/va/tva_client.c
++++ b/src/gallium/frontends/va/tva_client.c
+@@ -38,10 +38,9 @@
+  *    non-blocking + POLLOUT + SO_ERROR.
+  * 2) recv/send always loop to completion, handling EINTR and short
+  *    transfers; sends carry MSG_NOSIGNAL.
+- * 3) SHM is only an INTENT: the daemon sends the handshake response BEFORE
+- *    the memfd handoff and silently downgrades to inline framing if the
+- *    handoff times out.  A failed pickup is therefore not an error - just
+- *    continue with inline framing.  The fallback is mandatory here.
++ * 3) The daemon may decline SHM during negotiation. Legacy SHM may also
++ *    downgrade when the separate handoff fails. A malformed handoff on
++ *    the control socket invalidates framing and ends that session.
+  * 4) Error propagation: every failure path records code + human-readable
+  *    reason (including strerror); callers read tva_session_last_error().
+  * 5) No global mutable state: even the log flag lives per session.
+@@ -54,6 +53,7 @@
+ #include <errno.h>
+ #include <poll.h>
+ #include <stdarg.h>
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -72,6 +72,7 @@
+ struct tva_session {
+     int fd;                 /* daemon connection, non-blocking */
+     int log;                /* log flag, from DMD_VA_LOG */
++    int shm_on_control;      /* request the memfd over the control socket */
+ 
+     int codec;
+     int io_timeout_ms;
+@@ -273,6 +274,8 @@ static volatile uint32_t *shm_state_word(struct tva_session *s, int idx)
+     return (volatile uint32_t *)(s->shm_base + (size_t)idx * sizeof(uint32_t));
+ }
+ 
++static int shm_receive(struct tva_session *s, int fd);
++
+ /*
+  * Connect to the daemon's abstract socket and take the memfd via
+  * SCM_RIGHTS.  Returns -1 on failure (caller downgrades to inline framing;
+@@ -323,53 +326,76 @@ static int shm_attach(struct tva_session *s, const char *name)
+         }
+     }
+ 
+-    /* 12 bytes [slots][slot bytes][pool total] plus the memfd in SCM_RIGHTS.
+-     * The daemon sends it in one sendmsg; ancillary data never splits across
+-     * messages, but recvmsg may still EAGAIN first on a non-blocking fd. */
++    int result = shm_receive(s, sock);
++    close(sock);
++    return result;
++}
++
++static int shm_receive(struct tva_session *s, int fd)
++{
+     uint32_t meta[3];
+-    struct iovec io;
+-    io.iov_base = meta;
+-    io.iov_len = sizeof(meta);
+-    char cbuf[CMSG_SPACE(sizeof(int))];
++    struct iovec io = { meta, sizeof(meta) };
++    union {
++        struct cmsghdr alignment;
++        char bytes[CMSG_SPACE(sizeof(int))];
++    } control;
+     struct msghdr mh;
+-    ssize_t n;
++    ssize_t received;
+ 
+     for (;;) {
+-        if (wait_fd(sock, POLLIN, TVA_SHM_ATTACH_MS) != 1) {
+-            tva_c_log(s, "timed out waiting for the memfd");
+-            close(sock);
++        if (wait_fd(fd, POLLIN, TVA_SHM_ATTACH_MS) != 1)
+             return -1;
+-        }
+-        memset(cbuf, 0, sizeof(cbuf));
+         memset(&mh, 0, sizeof(mh));
+         mh.msg_iov = &io;
+         mh.msg_iovlen = 1;
+-        mh.msg_control = cbuf;
+-        mh.msg_controllen = sizeof(cbuf);
+-        n = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
+-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
++        mh.msg_control = control.bytes;
++        mh.msg_controllen = sizeof(control.bytes);
++        received = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC);
++        if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+             continue;
+         break;
+     }
+-
+-    if (n != (ssize_t)sizeof(meta)) {
+-        tva_c_log(s, "failed to receive shared memory parameters: n=%zd (%s)", n,
+-                  n < 0 ? strerror(errno) : "length mismatch");
+-        close(sock);
++    if (received <= 0)
+         return -1;
+-    }
+ 
+     int mfd = -1;
++    bool invalid = (mh.msg_flags & MSG_CTRUNC) != 0;
+     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+-            cm->cmsg_len == CMSG_LEN(sizeof(int))) {
+-            memcpy(&mfd, CMSG_DATA(cm), sizeof(int));
++        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
++            continue;
++        size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++        for (size_t i = 0; i < count; i++) {
++            int candidate;
++            memcpy(&candidate, CMSG_DATA(cm) + i * sizeof(int), sizeof(candidate));
++            if (mfd < 0) {
++                mfd = candidate;
++            } else {
++                close(candidate);
++                invalid = true;
++            }
++        }
++    }
++    if (mfd < 0)
++        return -1;
++
++    /* AF_UNIX stream data can arrive in pieces even when the fd has arrived. */
++    while (!invalid && (size_t)received < sizeof(meta)) {
++        if (wait_fd(fd, POLLIN, TVA_SHM_ATTACH_MS) != 1) {
++            invalid = true;
++            break;
++        }
++        ssize_t count = recv(fd, (char *)meta + received,
++                             sizeof(meta) - (size_t)received, 0);
++        if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
++            continue;
++        if (count <= 0) {
++            invalid = true;
+             break;
+         }
++        received += count;
+     }
+-    close(sock);
+-    if (mfd < 0) {
+-        tva_c_log(s, "no memfd in the response");
++    if (invalid) {
++        close(mfd);
+         return -1;
+     }
+ 
+@@ -377,10 +403,12 @@ static int shm_attach(struct tva_session *s, const char *name)
+     size_t slot_sz = (size_t)ntohl(meta[1]);
+     size_t total   = (size_t)ntohl(meta[2]);
+ 
+-    /* Self-check: refuse to read shared memory through inconsistent layout */
+-    if (slots <= 0 || slots > 64 || slot_sz == 0 ||
+-        total < SHM_CTRL_BYTES + slot_sz * (size_t)slots ||
+-        (size_t)slots * sizeof(uint32_t) > SHM_CTRL_BYTES) {
++    struct stat st;
++    /* Check the backing file as well as the wire layout before mmap. */
++    if (slots <= 0 || slots > 64 || total < SHM_CTRL_BYTES || slot_sz == 0 ||
++        slot_sz > (total - SHM_CTRL_BYTES) / (size_t)slots ||
++        fstat(mfd, &st) < 0 || !S_ISREG(st.st_mode) ||
++        st.st_size < 0 || (uint64_t)st.st_size < total) {
+         tva_c_log(s, "inconsistent shared memory parameters: slots=%d slot=%zu total=%zu",
+                   slots, slot_sz, total);
+         close(mfd);
+@@ -448,10 +476,9 @@ static int sock_connect_wait(int fd, const struct sockaddr *sa, socklen_t slen,
+ /* Connect to a path-based Unix socket.
+  *
+  * The socket lives in the shared tmp directory, so the container and Termux
+- * see the same file; authentication is plain file permissions.  The receive
+- * buffer must be enlarged explicitly (see the 4MB note) - the AF_UNIX
+- * default of 224KB cannot hold a single NV12 frame, which once collapsed
+- * throughput below realtime. */
++ * see the same file; access follows file permissions. Increase socket
++ * buffers for the normal inline path. The control-SHM client may run under
++ * a broker that disallows setsockopt, and carries image data in the memfd. */
+ static int unix_connect(struct tva_session *s, const char *path,
+                         int timeout_ms, struct tva_error *err)
+ {
+@@ -475,7 +502,7 @@ static int unix_connect(struct tva_session *s, const char *path,
+                           path, timeout_ms, err) < 0)
+         return -1;
+ 
+-    {
++    if (!s->shm_on_control) {
+         int bufsz = 4 * 1024 * 1024;
+         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+@@ -512,8 +539,10 @@ static int do_handshake(struct tva_session *s,
+     hello[2] = htonl((uint32_t)cfg->codec);
+     hello[3] = htonl((uint32_t)cfg->width);
+     hello[4] = htonl((uint32_t)cfg->height);
+-    hello[5] = htonl(cfg->want_shm ? (uint32_t)XFER_SHM
+-                                   : (uint32_t)XFER_INLINE);
++    XferMode requested = XFER_INLINE;
++    if (cfg->want_shm)
++        requested = s->shm_on_control ? XFER_SHM_CONTROL : XFER_SHM;
++    hello[5] = htonl((uint32_t)requested);
+     hello[6] = htonl(cfg->bitrate);
+     hello[7] = htonl(cfg->fps_num);
+     hello[8] = htonl(cfg->fps_den);
+@@ -638,11 +667,20 @@ static int do_handshake(struct tva_session *s,
+                       (unsigned long long)my_dev, (unsigned long long)my_ino);
+     }
+ 
+-    /* mode==SHM is only the daemon's intent: the response precedes the memfd
+-     * handoff, and a failed handoff downgrades silently.  A failed pickup is
+-     * therefore never fatal - continue with inline framing. */
++    /* A rejected pool can use inline framing. Once the control-socket mode
++     * is accepted, a malformed record means the stream cannot be reused. */
+     s->xfer = XFER_INLINE;
+-    if (mode == (uint32_t)XFER_SHM && nlen > 0) {
++    if (mode == XFER_SHM_CONTROL) {
++        if (requested != XFER_SHM_CONTROL || nlen != 0 ||
++            shm_receive(s, s->fd) < 0) {
++            sess_err(s, TVA_ERR_PROTOCOL, "invalid shared memory record on the control socket", 0);
++            if (err)
++                *err = s->err;
++            return -1;
++        }
++        s->xfer = XFER_SHM;
++        tva_c_log(s, "SHM memfd received over control socket");
++    } else if (mode == XFER_SHM && nlen > 0) {
+         if (shm_attach(s, name) == 0)
+             s->xfer = XFER_SHM;
+         else
+@@ -734,6 +772,8 @@ struct tva_session *tva_session_create(const struct tva_session_config *cfg,
+     }
+     s->fd = -1;
+     s->log = tva_log_wanted();
++    const char *control_shm = os_get_option("TERMUX_VA_SHM_ON_CONTROL");
++    s->shm_on_control = control_shm && !strcmp(control_shm, "1");
+     s->codec = cfg->codec;
+     s->io_timeout_ms = cfg->io_timeout_ms > 0 ? cfg->io_timeout_ms : TVA_DEF_IO_MS;
+     s->xfer = XFER_INLINE;
+diff --git a/src/gallium/frontends/va/tva_protocol.h b/src/gallium/frontends/va/tva_protocol.h
+index 24ecb88..78b9186 100644
+--- a/src/gallium/frontends/va/tva_protocol.h
++++ b/src/gallium/frontends/va/tva_protocol.h
+@@ -131,14 +131,17 @@ static inline int codec_base_id(int codec)
+  *   0 = inline : frame data is sent over the control socket itself
+  *   1 = SHM    : frame data is written into a memfd slot pool; the socket
+  *                only carries a 24-byte control message naming the slot
++ *   2 = SHM on control: the same slot pool and frame format, with the
++ *                       memfd sent over the existing filesystem socket.
+  *
+  * TVA: upstream calls value 0 "XFER_TCP" because upstream also had a TCP
+  * control transport.  termux-va is Unix-socket-only, so the constant is
+  * renamed XFER_INLINE; the WIRE VALUE 0 IS UNCHANGED and must stay 0.
+  */
+ typedef enum {
+-    XFER_INLINE = 0,
+-    XFER_SHM    = 1
++    XFER_INLINE      = 0,
++    XFER_SHM         = 1,
++    XFER_SHM_CONTROL = 2
+ } XferMode;
+ 
+ /* Handshake status codes (response word 1):

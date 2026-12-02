@@ -1,0 +1,38 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -255,4 +255,5 @@ struct kbase_kmod_dev {
+     * (kbase_kmod_jm_clean_imports()). */
+    simple_mtx_t nc_lock;
+    struct list_head nc_bos;
++   bool has_had_nc_imports;
+ };
+@@ -2723,6 +2724,10 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
+       simple_mtx_lock(&kbase_dev->nc_lock);
+       list_addtail(&kbase_bo->nc_link, &kbase_dev->nc_bos);
+       kbase_bo->nc_listed = true;
++      /* Publish the locked path before the imported BO can be used in a
++       * submit. Keep it enabled for the lifetime of the device. */
++      if (!p_atomic_read(&kbase_dev->has_had_nc_imports))
++         p_atomic_set(&kbase_dev->has_had_nc_imports, true);
+       simple_mtx_unlock(&kbase_dev->nc_lock);
+    }
+    mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
+@@ -3937,3 +3942,6 @@ kbase_kmod_jm_clean_imports(struct pan_kmod_dev *dev)
++   if (!p_atomic_read(&kd->has_had_nc_imports))
++      return;
++
+    simple_mtx_lock(&kd->nc_lock);
+    list_for_each_entry(struct kbase_kmod_bo, bo, &kd->nc_bos, nc_link) {
+       struct dma_buf_sync sync = {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -3578,6 +3578,5 @@ panvk_queue_submit(struct vk_queue *vk_queue,
+ #ifdef HAVE_PAN_KMOD_KBASE
+    if (gpu_queue_uses_kbase(submit.dev)) {
+-      /* Non-coherent CPU-mapped imports (PANVK_KBASE_IMPORT_SYNC=1): the
+-       * list is empty otherwise, then this is only a lock. */
++      /* Clean non-coherent CPU-mapped dma-buf imports before GPU work. */
+       if (vk_submit->command_buffer_count)
+          kbase_kmod_jm_clean_imports(submit.dev->kmod.dev);

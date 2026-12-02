@@ -1,0 +1,161 @@
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+index 77017ef..6683b82 100644
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -545,4 +545,31 @@ mmgaVaDecodeEndOfStreamV1(VADisplay dpy, VAContextID context_id)
+ }
+
++/* libavcodec exposes decoded surface IDs, but owns the VA context. */
++VA_PUBLIC_API VAStatus
++mmgaVaDecodeSurfaceEndOfStreamV1(VADisplay dpy, VASurfaceID surface);
++
++VA_PUBLIC_API VAStatus
++mmgaVaDecodeSurfaceEndOfStreamV1(VADisplay dpy, VASurfaceID surface)
++{
++   VADisplayContextP display = dpy;
++   if (!display || display->vadpy_magic != VA_DISPLAY_MAGIC)
++      return VA_STATUS_ERROR_INVALID_DISPLAY;
++
++   VADriverContextP ctx = display->pDriverContext;
++   if (!ctx || !ctx->vtable || ctx->vtable->vaDestroyContext != vlVaDestroyContext ||
++       !ctx->pDriverData)
++      return VA_STATUS_ERROR_INVALID_DISPLAY;
++
++   vlVaDriver *drv = VL_VA_DRIVER(ctx);
++   mtx_lock(&drv->mutex);
++   vlVaSurface *surf = handle_table_get(drv->htab, surface);
++   /* The handle table also contains VA objects of other types. */
++   VAStatus status = surf && _mesa_set_search(drv->surfaces, surf)
++      ? tva_bridge_signal_avc_surface_eos(surf->codec)
++      : VA_STATUS_ERROR_INVALID_SURFACE;
++   mtx_unlock(&drv->mutex);
++   return status;
++}
++
+ VAStatus
+ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
+diff --git a/src/gallium/frontends/va/tva_bridge.c b/src/gallium/frontends/va/tva_bridge.c
+index 9adacec..0db7abb 100644
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -106,4 +106,5 @@
+  * but each SHM slot is released immediately after staging. */
+ #define DMD_PIPELINE_DEPTH_MAX 32
++#define TVA_DRAIN_TIMEOUT_NS UINT64_C(5000000000)
+ #define TVA_FENCE_MAGIC 0x54564146u
+ static unsigned tva_pipeline_depth_default = 6;
+@@ -606,4 +607,6 @@ struct tva_codec {
+     bool drain_attempted; /* io_mutex */
+     int drain_status;
++    uint64_t avc_eos_last_unit; /* pend_mutex */
++    uint64_t avc_eos_deadline_ns;
+ };
+
+@@ -4651,4 +4654,15 @@ tva_codec_fence_wait_impl(struct pipe_video_codec *codec,
+         }
+
++        const bool avc_eos = c->avc_eos_deadline_ns &&
++                             p->unit_seq <= c->avc_eos_last_unit;
++        if (avc_eos && now >= c->avc_eos_deadline_ns) {
++            TVA_TRACE("AVC explicit drain timed out at unit=%u", p->unit_seq);
++            p->ready = true;
++            p->failed = true;
++            u_cnd_monotonic_broadcast(&c->pend_cond);
++            ret = 0;
++            break;
++        }
++
+         /* H.264 and HEVC decoders can retain a terminal reordered picture
+          * even after the last access unit has been submitted.  There is no
+@@ -4665,5 +4679,5 @@ tva_codec_fence_wait_impl(struct pipe_video_codec *codec,
+         const uint64_t reorder_idle_ns =
+             (uint64_t)tva_reorder_drain_idle_ms() * 1000000ull;
+-        if (reordered && p->unit_seq + 1 >= c->next_unit &&
++        if (!avc_eos && reordered && p->unit_seq + 1 >= c->next_unit &&
+             now - wait_start_ns >= reorder_idle_ns) {
+             if (!c->reorder_drain_sent) {
+@@ -4703,4 +4717,6 @@ tva_codec_fence_wait_impl(struct pipe_video_codec *codec,
+         uint64_t wake_ns = infinite ? now + 200000000ull :
+                            MIN2(deadline_ns, now + 200000000ull);
++        if (avc_eos)
++            wake_ns = MIN2(wake_ns, c->avc_eos_deadline_ns);
+         struct timespec ts;
+         timespec_from_nsec(&ts, wake_ns);
+@@ -4909,4 +4925,46 @@ tva_bridge_signal_eos(struct pipe_video_codec *codec)
+ }
+
++VAStatus
++tva_bridge_signal_avc_surface_eos(struct pipe_video_codec *codec)
++{
++    if (!codec || codec->destroy != tva_codec_destroy ||
++        codec->entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM ||
++        u_reduce_video_profile(codec->profile) != PIPE_VIDEO_FORMAT_MPEG4_AVC)
++        return VA_STATUS_ERROR_UNIMPLEMENTED;
++
++    struct tva_codec *c = tva_codec(codec);
++    mtx_lock(&c->pend_mutex);
++    if (c->broken || !c->sess || c->h264_bootstrap_count) {
++        mtx_unlock(&c->pend_mutex);
++        return VA_STATUS_ERROR_OPERATION_FAILED;
++    }
++    if (c->avc_eos_deadline_ns && c->avc_eos_last_unit == c->next_unit) {
++        mtx_unlock(&c->pend_mutex);
++        return VA_STATUS_SUCCESS;
++    }
++
++    bool drain = false;
++    for (unsigned i = 0; i < c->pend_count; i++) {
++        const struct tva_pending *p =
++            &c->pend[(c->pend_head + i) % DMD_PIPELINE_DEPTH_MAX];
++        drain |= p->fence && !p->ready;
++    }
++    if (drain) {
++        c->avc_eos_last_unit = c->next_unit;
++        c->avc_eos_deadline_ns = os_time_get_nano() + TVA_DRAIN_TIMEOUT_NS;
++        u_cnd_monotonic_broadcast(&c->pend_cond);
++    }
++    mtx_unlock(&c->pend_mutex);
++
++    if (drain) {
++        TVA_TRACE("AVC explicit drain after unit=%" PRIu64, c->next_unit);
++        if (tva_send_drain(c) != TVA_OK) {
++            tva_mark_broken(c);
++            return VA_STATUS_ERROR_OPERATION_FAILED;
++        }
++    }
++    return VA_STATUS_SUCCESS;
++}
++
+ void
+ tva_bridge_finish_decode(struct pipe_video_codec *codec)
+@@ -4943,5 +5001,5 @@ tva_bridge_finish_decode(struct pipe_video_codec *codec)
+         }
+     }
+-    const uint64_t deadline = os_time_get_nano() + 5000000000ull;
++    const uint64_t deadline = os_time_get_nano() + TVA_DRAIN_TIMEOUT_NS;
+     for (unsigned i = 0; i < count; i++) {
+         uint64_t now = os_time_get_nano();
+diff --git a/src/gallium/frontends/va/tva_bridge.h b/src/gallium/frontends/va/tva_bridge.h
+index 1bdce38..61c792e 100644
+--- a/src/gallium/frontends/va/tva_bridge.h
++++ b/src/gallium/frontends/va/tva_bridge.h
+@@ -20,4 +20,5 @@
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <va/va.h>
+
+ #include "pipe/p_video_enums.h"
+@@ -67,4 +68,7 @@ bool tva_bridge_can_signal_eos(struct pipe_video_codec *codec);
+ bool tva_bridge_signal_eos(struct pipe_video_codec *codec);
+
++/* End the AVC reference chain. Called with the VA driver mutex held. */
++VAStatus tva_bridge_signal_avc_surface_eos(struct pipe_video_codec *codec);
++
+ /*
+  * Fill the underlying screen's NULL video capability hooks
+diff --git a/src/gallium/targets/va/va.sym.in b/src/gallium/targets/va/va.sym.in
+index c533674..5f13811 100644
+--- a/src/gallium/targets/va/va.sym.in
++++ b/src/gallium/targets/va/va.sym.in
+@@ -4,0 +5 @@
++		mmgaVaDecodeSurfaceEndOfStreamV1;

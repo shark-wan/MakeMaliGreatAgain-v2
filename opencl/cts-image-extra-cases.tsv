@@ -1,0 +1,6 @@
+# executable	case	gate
+test_kernel_image_methods	1D	required
+test_kernel_image_methods	1Darray	required
+test_kernel_image_methods	1Dbuffer	required
+test_kernel_image_methods	2Darray	required
+test_kernel_image_methods	3D	required

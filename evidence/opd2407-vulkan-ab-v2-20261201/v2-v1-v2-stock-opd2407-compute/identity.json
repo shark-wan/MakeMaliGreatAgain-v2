@@ -1,0 +1,55 @@
+{
+  "mount_namespace": "mnt:[4026536625]",
+  "pid_namespaces": {
+    "host": "pid:[4026531836]"
+  },
+  "target_pid": "258179",
+  "options": {
+    "container": "mmgakdefull",
+    "bundle": "./benchmark-bundle",
+    "build": false,
+    "panvk_icd": "/tmp/mmga-panvk27.0QKBiFJ4/panfrost_icd.aarch64.json",
+    "control_icd": "/usr/share/vulkan/icd.d/mmga-panvk.json",
+    "compare_kraid": false,
+    "compare_guest_user": null,
+    "library_path": [
+      "/opt/mmga/wayland-1.26.0/lib"
+    ],
+    "drirc_config_dir": "/tmp/mmga-panvk27.0QKBiFJ4/drirc.d",
+    "uid": 9000,
+    "gid": 9000,
+    "groups": null,
+    "cpu": 4,
+    "rounds": 6,
+    "warmup": 20,
+    "frames": 30,
+    "pause": 2.0,
+    "timeout": 40,
+    "workload": "compute",
+    "timestamps": "off",
+    "output": "build/perf/v2-v1-v2-stock-opd2407-compute"
+  },
+  "guest_gpu_groups": "786",
+  "probe_sha256": {
+    "compute-timing-android": "15c659294329b6b2072f6eb81f6f42cb46adcdb52ddb671984d7a3875541952b",
+    "compute-timing-linux": "17e83081ab6454640491de89298c49d43c96b3a62da872419461965b25660828",
+    "mmga-hostpid-exec": "43fd26fa8e888fe60736735e0d397629a8fc1013c3a7e0eba4d1272733120cfd",
+    "compute_recurrence.spv": "50f76b4ef73b2bb35ea1e87e0d189ecaf30015b94ba6c60d8e50d266471fe4a0"
+  },
+  "android_build": "OnePlus/OPD2407/OP615AL1:16/UKQ1.231108.001/V.56a94d5-33cc06a:user/release-keys",
+  "model": "OPD2407",
+  "icds": {
+    "panvk": [
+      "/tmp/mmga-panvk27.0QKBiFJ4/lib/libvulkan_panfrost.so",
+      "dbe294f1d51df1b6a8e6d115961093f6a1a8957e27d3d8de0bede50e4e2c7ae4"
+    ],
+    "control": [
+      "/opt/mmga/mesa-26.3.0/lib/aarch64-linux-gnu/libvulkan_panfrost.so",
+      "ca11608d5cb6afae68e70a21f9b77c934c88342fa92958fa3693aa073fdf5450"
+    ]
+  },
+  "android_loader": "8b6b03c7b9395f87e27a040bc5c23a96e2dc78151a51406e4cd5003d554c7d64  /system/lib64/libvulkan.so",
+  "android_vendor_icds": [
+    "e2fc9d4358397d2981e542f9adcfe7774931f28eb769ada14921756666ccd070  /vendor/lib64/hw/vulkan.mali.so"
+  ]
+}

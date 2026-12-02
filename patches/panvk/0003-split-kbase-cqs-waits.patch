@@ -1,0 +1,56 @@
+SPDX-License-Identifier: MIT
+
+panvk: split kbase CQS waits into single-object commands
+
+Mali kbase R44p1's KCPU timeout dump can overflow its fixed formatting
+buffer when one CQS_WAIT_OPERATION contains three objects, turning an
+ordinary GPU hang into a kernel BRK. Enqueue the CQS waits as ordered
+single-object commands before FENCE_SIGNAL, matching the all-of semantics
+while keeping each pending command's diagnostic record bounded.
+
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1172,7 +1172,7 @@
+          .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+          .info.cqs_wait_operation = {
+             .objs = (uintptr_t)waits,
+-            .nr_objs = count,
++            .nr_objs = 1,
+          },
+       },
+       {
+@@ -1217,16 +1217,30 @@
+       kbase_dev->kcpu_export.valid = true;
+    }
+ 
+-   for (unsigned i = count ? 0 : 1; i < 2; i++) {
+-      struct kbase_ioctl_kcpu_queue_enqueue enqueue = {
+-         .addr = (uintptr_t)&commands[i],
++   /* A KCPU queue executes commands in order, so sequential one-object CQS
++    * waits have the same all-of semantics as one multi-object wait. Keeping
++    * each command to one object also avoids the R44p1 timeout-dump overflow. */
++   for (unsigned i = 0; i < count; i++) {
++      commands[0].info.cqs_wait_operation.objs = (uintptr_t)&waits[i];
++      struct kbase_ioctl_kcpu_queue_enqueue enqueue_wait = {
++         .addr = (uintptr_t)&commands[0],
+          .nr_commands = 1,
+          .id = kbase_dev->kcpu_export.id,
+       };
+-      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue)) {
++      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue_wait)) {
+          simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
+          return -1;
+       }
++   }
++
++   struct kbase_ioctl_kcpu_queue_enqueue enqueue_fence = {
++      .addr = (uintptr_t)&commands[1],
++      .nr_commands = 1,
++      .id = kbase_dev->kcpu_export.id,
++   };
++   if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue_fence)) {
++      simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
++      return -1;
+    }
+    simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
+ 

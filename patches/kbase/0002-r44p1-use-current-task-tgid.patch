@@ -1,0 +1,18 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+mali_kbase: take the creator TGID reference from the current task
+
+Keep the global TGID used for accounting and acquire its PID reference from
+the creating task. This preserves the existing RCU and reference handling.
+
+Backport the context lookup from AOSP Akita commit
+c009f0a10bf01666ee94f7a3f96e8ad1f122a2ed to OnePlusOSS r44p1.
+Apply this alternative to pristine r44p1 in place of 0001.
+--- a/vendor/mediatek/kernel_modules/gpu/gpu_mali/mali_avalon/mali-r44p1/drivers/gpu/arm/midgard/context/mali_kbase_context.c
++++ b/vendor/mediatek/kernel_modules/gpu/gpu_mali/mali_avalon/mali-r44p1/drivers/gpu/arm/midgard/context/mali_kbase_context.c
+@@ -149,4 +149,4 @@ int kbase_context_common_init(struct kbase_context *kctx)
+ 		rcu_read_lock();
+-		pid_struct = find_get_pid(kctx->tgid);
++		pid_struct = get_pid(task_tgid(current));
+ 		if (likely(pid_struct)) {
+ 			struct task_struct *task = pid_task(pid_struct, PIDTYPE_PID);

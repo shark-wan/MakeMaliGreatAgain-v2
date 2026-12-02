@@ -1,0 +1,26 @@
+egl/wayland: allow explicit Zink Kopper without a DRM render node
+
+On kbase, the Vulkan ICD opens /dev/mali0 itself. Reuse the existing
+Kopper loader for Wayland displays that have no usable DRM render node.
+Selecting the fd-less path is opt-in and still honors LIBGL_KOPPER_DISABLE.
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3265,4 +3265,4 @@
+-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware)) {
++   if (!dri2_setup_device(disp, dri2_dpy->fd_render_gpu < 0)) {
+       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
+       goto cleanup;
+    }
+@@ -3297,6 +3297,12 @@
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++   /* Kbase is accessed by the Vulkan ICD, so Kopper needs no DRM fd. */
++   if (disp->Options.Zink &&
++       debug_get_bool_option("MMGA_EGL_WAYLAND_KOPPER", false) &&
++       !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false))
++      return dri2_initialize_wayland_swrast(disp);
++
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else

@@ -1,0 +1,45 @@
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -251,8 +251,10 @@
+       goto error_pipe;
+    }
+
+-   if (tva_bridge_active())
++   if (tva_bridge_active()) {
+       tva_bridge_pipe_set_codec_hooks(drv->pipe);
++      drv->tva_bridge_decode = true;
++   }
+
+    drv->htab = handle_table_create();
+    if (!drv->htab)
+diff --git a/src/gallium/frontends/va/decode.c b/src/gallium/frontends/va/decode.c
+--- a/src/gallium/frontends/va/decode.c
++++ b/src/gallium/frontends/va/decode.c
+@@ -43,6 +43,15 @@
+       break;
+
+    case PIPE_VIDEO_FORMAT_AV1:
++      if (drv->tva_bridge_decode) {
++         const VADecPictureParameterBufferAV1 *av1 = buf->data;
++         if (!av1 || buf->size < sizeof(*av1) || buf->num_elements != 1)
++            return VA_STATUS_ERROR_INVALID_BUFFER;
++         /* AV1 Main shares its VLD profile across bit depths. The current
++          * Termux:VA transport carries only 8-bit NV12. */
++         if (av1->bit_depth_idx != 0)
++            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++      }
+       vaStatus = vlVaHandlePictureParameterBufferAV1(drv, context, buf);
+       break;
+
+diff --git a/src/gallium/frontends/va/va_private.h b/src/gallium/frontends/va/va_private.h
+--- a/src/gallium/frontends/va/va_private.h
++++ b/src/gallium/frontends/va/va_private.h
+@@ -339,6 +339,7 @@
+ typedef struct {
+    struct vl_screen *vscreen;
+    struct pipe_context *pipe;
++   bool tva_bridge_decode;
+    struct pipe_context *pipe2;
+    struct handle_table *htab;
+    struct set *surfaces;

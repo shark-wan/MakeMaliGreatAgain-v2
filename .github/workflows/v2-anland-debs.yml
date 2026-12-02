@@ -1,0 +1,60 @@
+name: Build Ubuntu 26.04 Anland packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/v2-development
+    paths:
+      - .github/workflows/v2-anland-debs.yml
+      - scripts/build-v2-anland-debs.sh
+      - rootfs/ubuntu2604/anland-sources.sha256
+      - rootfs/ubuntu2604/ubuntu.sources
+      - patches/anland/0002-kwin-transition-diagnostics.patch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Check out build scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build patched KWin and Xwayland
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          install -d "$RUNNER_TEMP/anland-build"
+          docker run --rm --interactive --platform linux/arm64 \
+            --volume "$GITHUB_WORKSPACE:/project:ro" \
+            --volume "$RUNNER_TEMP/anland-build:/build" \
+            --volume /etc/ssl/certs/ca-certificates.crt:/tmp/runner-certs.pem:ro \
+            --env DEBIAN_FRONTEND=noninteractive \
+            ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
+            bash -euo pipefail -s <<'BUILD'
+          test "$(dpkg --print-architecture)" = arm64
+          test -s /tmp/runner-certs.pem
+          sed 's/^Types: deb$/Types: deb deb-src/' /project/rootfs/ubuntu2604/ubuntu.sources > /etc/apt/sources.list.d/ubuntu.sources
+          printf 'Acquire::https::CaInfo "/tmp/runner-certs.pem";\nAcquire::Retries "3";\n' >/etc/apt/apt.conf.d/99-mmga-network
+          apt-get -o APT::Update::Error-Mode=any update
+          apt-get install -y --no-install-recommends build-essential ca-certificates dpkg-dev git patch
+          apt-get build-dep -y --no-install-recommends 'kwin=4:6.6.7-0ubuntu0.1' 'xwayland=2:24.1.10-1'
+          git init /build/anland
+          git -C /build/anland fetch --depth 1 https://github.com/SuperTurtleDev/anland.git 715e8e08c246d0f1808a39c3d2d27e53d9ea8a30
+          /project/scripts/build-v2-anland-debs.sh --build /build/anland /build/mmga-anland
+          BUILD
+
+      - name: Upload packages and source versions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mmga-anland-ubuntu2604-arm64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/anland-build/mmga-anland/debs/
+            ${{ runner.temp }}/anland-build/mmga-anland/sources.tsv
+          if-no-files-found: error
+          retention-days: 14

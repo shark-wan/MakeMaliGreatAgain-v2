@@ -1,0 +1,415 @@
+diff --git a/dom/media/MediaFormatReader.cpp b/dom/media/MediaFormatReader.cpp
+index 565b81a..f7a0264 100644
+--- a/dom/media/MediaFormatReader.cpp
++++ b/dom/media/MediaFormatReader.cpp
+@@ -2357,7 +2357,10 @@ void MediaFormatReader::DrainDecoder(TrackType aTrack) {
+
+   DDLOG(DDLogCategory::Log, "draining", DDNoValue{});
+   RefPtr<MediaFormatReader> self = this;
+-  decoder.mDecoder->Drain()
++  RefPtr drain = decoder.mDemuxEOS || decoder.mNextStreamSourceID.isSome()
++                     ? decoder.mDecoder->DrainForEndOfStream()
++                     : decoder.mDecoder->Drain();
++  drain
+       ->Then(
+           mTaskQueue, __func__,
+           [this, self, aTrack,
+diff --git a/dom/media/ipc/PRemoteDecoder.ipdl b/dom/media/ipc/PRemoteDecoder.ipdl
+index a1a80df..acb4e00 100644
+--- a/dom/media/ipc/PRemoteDecoder.ipdl
++++ b/dom/media/ipc/PRemoteDecoder.ipdl
+@@ -76,7 +76,7 @@ parent:
+   // on the manager protocol.
+   async Decode(nullable ArrayOfRemoteMediaRawData data) returns (DecodeResultIPDL result);
+   async Flush() returns (MediaResult error);
+-  async Drain() returns (DecodeResultIPDL result);
++  async Drain(bool aEndOfStream) returns (DecodeResultIPDL result);
+   async Shutdown() returns (bool unused);
+   // To clear the threshold, call with INT64_MIN.
+   async SetSeekThreshold(TimeUnit time);
+diff --git a/dom/media/ipc/RemoteDecoderChild.cpp b/dom/media/ipc/RemoteDecoderChild.cpp
+index 434d52f..d15a208 100644
+--- a/dom/media/ipc/RemoteDecoderChild.cpp
++++ b/dom/media/ipc/RemoteDecoderChild.cpp
+@@ -184,11 +184,12 @@ RefPtr<MediaDataDecoder::FlushPromise> RemoteDecoderChild::Flush() {
+   return mFlushPromise.Ensure(__func__);
+ }
+
+-RefPtr<MediaDataDecoder::DecodePromise> RemoteDecoderChild::Drain() {
++RefPtr<MediaDataDecoder::DecodePromise> RemoteDecoderChild::Drain(
++    bool aEndOfStream) {
+   AssertOnManagerThread();
+
+   RefPtr<RemoteDecoderChild> self = this;
+-  SendDrain()->Then(
++  SendDrain(aEndOfStream)->Then(
+       mThread, __func__,
+       [self, this](DecodeResultIPDL&& aResponse) {
+         if (mDrainPromise.IsEmpty()) {
+diff --git a/dom/media/ipc/RemoteDecoderChild.h b/dom/media/ipc/RemoteDecoderChild.h
+index 1573515..64297c1 100644
+--- a/dom/media/ipc/RemoteDecoderChild.h
++++ b/dom/media/ipc/RemoteDecoderChild.h
+@@ -31,7 +31,7 @@ class RemoteDecoderChild : public ShmemRecycleAllocator<RemoteDecoderChild>,
+   RefPtr<MediaDataDecoder::InitPromise> Init();
+   RefPtr<MediaDataDecoder::DecodePromise> Decode(
+       const nsTArray<RefPtr<MediaRawData>>& aSamples);
+-  RefPtr<MediaDataDecoder::DecodePromise> Drain();
++  RefPtr<MediaDataDecoder::DecodePromise> Drain(bool aEndOfStream);
+   RefPtr<MediaDataDecoder::FlushPromise> Flush();
+   RefPtr<mozilla::ShutdownPromise> Shutdown();
+   bool IsHardwareAccelerated(nsACString& aFailureReason) const;
+diff --git a/dom/media/ipc/RemoteDecoderParent.cpp b/dom/media/ipc/RemoteDecoderParent.cpp
+index 5066bb1..78ff942 100644
+--- a/dom/media/ipc/RemoteDecoderParent.cpp
++++ b/dom/media/ipc/RemoteDecoderParent.cpp
+@@ -215,7 +215,7 @@ mozilla::ipc::IPCResult RemoteDecoderParent::RecvFlush(
+ }
+
+ mozilla::ipc::IPCResult RemoteDecoderParent::RecvDrain(
+-    DrainResolver&& aResolver) {
++    const bool& aEndOfStream, DrainResolver&& aResolver) {
+   MOZ_ASSERT(OnManagerThread());
+   if (!mDecoder) {
+     aResolver(MediaResult(NS_ERROR_ABORT, __func__));
+@@ -227,7 +227,9 @@ mozilla::ipc::IPCResult RemoteDecoderParent::RecvDrain(
+   mPendingDrainResolver.emplace(std::move(aResolver));
+   RefPtr<RemoteDecoderParent> self = this;
+   mDrainRequest.DisconnectIfExists();
+-  mDecoder->Drain()
++  RefPtr drain =
++      aEndOfStream ? mDecoder->DrainForEndOfStream() : mDecoder->Drain();
++  drain
+       ->Then(
+           mManagerThread, __func__,
+           [self, this](
+diff --git a/dom/media/ipc/RemoteDecoderParent.h b/dom/media/ipc/RemoteDecoderParent.h
+index 30a4c65..b83be66 100644
+--- a/dom/media/ipc/RemoteDecoderParent.h
++++ b/dom/media/ipc/RemoteDecoderParent.h
+@@ -37,7 +37,7 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
+   IPCResult RecvDecode(ArrayOfRemoteMediaRawData* aData,
+                        DecodeResolver&& aResolver);
+   IPCResult RecvFlush(FlushResolver&& aResolver);
+-  IPCResult RecvDrain(DrainResolver&& aResolver);
++  IPCResult RecvDrain(const bool& aEndOfStream, DrainResolver&& aResolver);
+   IPCResult RecvShutdown(ShutdownResolver&& aResolver);
+   IPCResult RecvSetSeekThreshold(const media::TimeUnit& aTime);
+
+diff --git a/dom/media/ipc/RemoteMediaDataDecoder.cpp b/dom/media/ipc/RemoteMediaDataDecoder.cpp
+index 77f6237..8ce5ba3 100644
+--- a/dom/media/ipc/RemoteMediaDataDecoder.cpp
++++ b/dom/media/ipc/RemoteMediaDataDecoder.cpp
+@@ -122,14 +122,24 @@ RefPtr<MediaDataDecoder::FlushPromise> RemoteMediaDataDecoder::Flush() {
+ }
+
+ RefPtr<MediaDataDecoder::DecodePromise> RemoteMediaDataDecoder::Drain() {
++  return DrainInternal(false);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> RemoteMediaDataDecoder::DrainForEndOfStream() {
++  return DrainInternal(true);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> RemoteMediaDataDecoder::DrainInternal(
++    bool aEndOfStream) {
+   auto managerThread = RemoteMediaManagerChild::GetManagerThread();
+   if (!managerThread) {
+     return DecodePromise::CreateAndReject(NS_ERROR_DOM_MEDIA_CANCELED,
+                                           __func__);
+   }
+   RefPtr<RemoteMediaDataDecoder> self = this;
+-  return InvokeAsync(managerThread, __func__,
+-                     [self]() { return self->mChild->Drain(); });
++  return InvokeAsync(managerThread, __func__, [self, aEndOfStream]() {
++    return self->mChild->Drain(aEndOfStream);
++  });
+ }
+
+ RefPtr<ShutdownPromise> RemoteMediaDataDecoder::Shutdown() {
+diff --git a/dom/media/ipc/RemoteMediaDataDecoder.h b/dom/media/ipc/RemoteMediaDataDecoder.h
+index 83d849b..ef4c1ac 100644
+--- a/dom/media/ipc/RemoteMediaDataDecoder.h
++++ b/dom/media/ipc/RemoteMediaDataDecoder.h
+@@ -35,6 +35,7 @@ class RemoteMediaDataDecoder final
+   RefPtr<DecodePromise> DecodeBatch(
+       nsTArray<RefPtr<MediaRawData>>&& aSamples) override;
+   RefPtr<DecodePromise> Drain() override;
++  RefPtr<DecodePromise> DrainForEndOfStream() override;
+   RefPtr<FlushPromise> Flush() override;
+   RefPtr<ShutdownPromise> Shutdown() override;
+   bool IsHardwareAccelerated(nsACString& aFailureReason) const override;
+@@ -47,6 +48,7 @@ class RemoteMediaDataDecoder final
+   bool ShouldDecoderAlwaysBeRecycled() const override;
+
+  private:
++  RefPtr<DecodePromise> DrainInternal(bool aEndOfStream);
+   ~RemoteMediaDataDecoder();
+
+   // Only ever written to from the reader task queue (during the constructor and
+diff --git a/dom/media/platforms/AllocationPolicy.h b/dom/media/platforms/AllocationPolicy.h
+index 41d591b..236b0af 100644
+--- a/dom/media/platforms/AllocationPolicy.h
++++ b/dom/media/platforms/AllocationPolicy.h
+@@ -137,6 +137,9 @@ class AllocationWrapper final : public MediaDataDecoder {
+     return mDecoder->DecodeBatch(std::move(aSamples));
+   }
+   RefPtr<DecodePromise> Drain() override { return mDecoder->Drain(); }
++  RefPtr<DecodePromise> DrainForEndOfStream() override {
++    return mDecoder->DrainForEndOfStream();
++  }
+   RefPtr<FlushPromise> Flush() override { return mDecoder->Flush(); }
+   bool IsHardwareAccelerated(nsACString& aFailureReason) const override {
+     return mDecoder->IsHardwareAccelerated(aFailureReason);
+diff --git a/dom/media/platforms/PlatformDecoderModule.h b/dom/media/platforms/PlatformDecoderModule.h
+index c6086bb..84d9b82 100644
+--- a/dom/media/platforms/PlatformDecoderModule.h
++++ b/dom/media/platforms/PlatformDecoderModule.h
+@@ -573,6 +573,10 @@ class MediaDataDecoder : public DecoderDoctorLifeLogger<MediaDataDecoder> {
+   // drain.
+   virtual RefPtr<DecodePromise> Drain() = 0;
+
++  // Drains at end of stream, or before replacing the decoder. Any future
++  // decoding starts with a new reference chain.
++  virtual RefPtr<DecodePromise> DrainForEndOfStream() { return Drain(); }
++
+   // Causes all samples in the decoding pipeline to be discarded. When this
+   // promise resolves, the decoder must be ready to accept new data for
+   // decoding. This function is called when the demuxer seeks, before decoding
+diff --git a/dom/media/platforms/agnostic/eme/EMEDecoderModule.cpp b/dom/media/platforms/agnostic/eme/EMEDecoderModule.cpp
+index 7cf1139..5a91c44 100644
+--- a/dom/media/platforms/agnostic/eme/EMEDecoderModule.cpp
++++ b/dom/media/platforms/agnostic/eme/EMEDecoderModule.cpp
+@@ -232,7 +232,13 @@ class EMEDecryptor final : public MediaDataDecoder,
+     });
+   }
+
+-  RefPtr<DecodePromise> Drain() override {
++  RefPtr<DecodePromise> Drain() override { return DrainInternal(false); }
++
++  RefPtr<DecodePromise> DrainForEndOfStream() override {
++    return DrainInternal(true);
++  }
++
++  RefPtr<DecodePromise> DrainInternal(bool aEndOfStream) {
+     MOZ_ASSERT(mThread->IsOnCurrentThread());
+     MOZ_ASSERT(!mIsShutdown);
+     MOZ_ASSERT(mDecodePromise.IsEmpty() && !mDecodeRequest.Exists(),
+@@ -242,7 +248,8 @@ class EMEDecryptor final : public MediaDataDecoder,
+       holder->DisconnectIfExists();
+       iter.Remove();
+     }
+-    return mDecoder->Drain();
++    return aEndOfStream ? mDecoder->DrainForEndOfStream()
++                        : mDecoder->Drain();
+   }
+
+   RefPtr<ShutdownPromise> Shutdown() override {
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+index f50bd92..2b739a7 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+@@ -608,6 +608,10 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::InitVAAPIDecoder() {
+     mDeferVAAPIExport = depth && strcmp(depth, "2") == 0;
+     if (mDeferVAAPIExport) {
+       FFMPEG_LOG("  MMGA VA-API queue depth 2");
++      if (auto getFunction = VALibWrapper::sFuncs.vaGetLibFunc) {
++        mVAAPIDecodeEndOfStream = reinterpret_cast<VAAPIDecodeEndOfStream>(
++            getFunction(mDisplay, "mmgaVaDecodeSurfaceEndOfStreamV1"));
++      }
+     }
+   }
+
+@@ -2185,6 +2189,16 @@ bool FFmpegVideoDecoder<LIBAV_VER>::GetVAAPISurfaceDescriptor(
+   return true;
+ }
+
++RefPtr<MediaDataDecoder::DecodePromise>
++FFmpegVideoDecoder<LIBAV_VER>::DrainForEndOfStream() {
++  return InvokeAsync(mTaskQueue, __func__, [self = RefPtr{this}] {
++    MOZ_ASSERT(!self->mDrainingVAAPIEndOfStream);
++    self->mDrainingVAAPIEndOfStream = true;
++    auto reset = MakeScopeExit([&] { self->mDrainingVAAPIEndOfStream = false; });
++    return self->ProcessDrain();
++  });
++}
++
+ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImageVAAPI(
+     int64_t aOffset, int64_t aPts, int64_t aDuration,
+     MediaDataDecoder::DecodedData& aResults) {
+@@ -2193,6 +2207,16 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImageVAAPI(
+                        RESULT_DETAIL("VAAPI frame missing hw_frames_ctx"));
+   }
+
++  if (mDrainingVAAPIEndOfStream && mVAAPIDecodeEndOfStream) {
++    // Export waits for MediaCodec. Signal its decoder before any tail surface
++    // can block, including the deferred frame exported before the null packet.
++    const VASurfaceID surfaceId = (VASurfaceID)(uintptr_t)mFrame->data[3];
++    const VAStatus status = mVAAPIDecodeEndOfStream(mDisplay, surfaceId);
++    if (status != VA_STATUS_SUCCESS && status != VA_STATUS_ERROR_UNIMPLEMENTED) {
++      return MediaResult(NS_ERROR_DOM_MEDIA_DECODE_ERR,
++                         RESULT_DETAIL("VAAPI end of stream failed: %d", status));
++    }
++  }
+   VADRMPRIMESurfaceDescriptor vaDesc;
+   if (!GetVAAPISurfaceDescriptor(&vaDesc)) {
+     return MediaResult(
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+index 5e4b691..6e22166 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+@@ -98,6 +98,9 @@ class FFmpegVideoDecoder<LIBAV_VER>
+   ~FFmpegVideoDecoder();
+
+   RefPtr<InitPromise> Init() override;
++#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++  RefPtr<DecodePromise> DrainForEndOfStream() override;
++#endif
+   void InitCodecContext() MOZ_REQUIRES(sMutex) override;
+   nsCString GetDescriptionName() const override {
+ #ifdef USING_MOZFFVPX
+@@ -305,6 +308,9 @@ class FFmpegVideoDecoder<LIBAV_VER>
+     media::TimeUnit mDuration;
+   };
+   bool mDeferVAAPIExport = false;
++  bool mDrainingVAAPIEndOfStream = false;
++  using VAAPIDecodeEndOfStream = int (*)(VADisplay, unsigned int);
++  VAAPIDecodeEndOfStream mVAAPIDecodeEndOfStream = nullptr;
+   AVFrame* mDeferredVAAPIFrame = nullptr;
+   Maybe<DeferredVAAPIInput> mDeferredVAAPIInput;
+   static nsTArray<AVCodecID> mAcceleratedFormats;
+diff --git a/dom/media/platforms/ffmpeg/VALibWrapper.cpp b/dom/media/platforms/ffmpeg/VALibWrapper.cpp
+index 76935cf..085c97e 100644
+--- a/dom/media/platforms/ffmpeg/VALibWrapper.cpp
++++ b/dom/media/platforms/ffmpeg/VALibWrapper.cpp
+@@ -31,6 +31,7 @@ void VALibWrapper::Link() {
+   if (mVALib) {
+     VA_FUNC_OPTION_SILENT(vaExportSurfaceHandle)
+     VA_FUNC_OPTION_SILENT(vaSyncSurface)
++    VA_FUNC_OPTION_SILENT(vaGetLibFunc)
+     VA_FUNC_OPTION_SILENT(vaInitialize)
+     VA_FUNC_OPTION_SILENT(vaTerminate)
+   }
+diff --git a/dom/media/platforms/ffmpeg/VALibWrapper.h b/dom/media/platforms/ffmpeg/VALibWrapper.h
+index 5c34ded..4c4fc91 100644
+--- a/dom/media/platforms/ffmpeg/VALibWrapper.h
++++ b/dom/media/platforms/ffmpeg/VALibWrapper.h
+@@ -49,6 +49,8 @@ class MOZ_ONLY_USED_TO_AVOID_STATIC_CONSTRUCTORS VALibWrapper {
+  public:
+   int (*vaExportSurfaceHandle)(void*, unsigned int, uint32_t, uint32_t, void*);
+   int (*vaSyncSurface)(void*, unsigned int);
++  using VAPrivateFunction = int (*)();
++  VAPrivateFunction (*vaGetLibFunc)(VADisplay, const char*);
+
+  private:
+   PRLibrary* mVALib;
+diff --git a/dom/media/platforms/wrappers/MediaChangeMonitor.cpp b/dom/media/platforms/wrappers/MediaChangeMonitor.cpp
+index 36c4259..b03effa 100644
+--- a/dom/media/platforms/wrappers/MediaChangeMonitor.cpp
++++ b/dom/media/platforms/wrappers/MediaChangeMonitor.cpp
+@@ -1070,11 +1070,21 @@ RefPtr<MediaDataDecoder::FlushPromise> MediaChangeMonitor::Flush() {
+ }
+
+ RefPtr<MediaDataDecoder::DecodePromise> MediaChangeMonitor::Drain() {
++  return DrainInternal(false);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> MediaChangeMonitor::DrainForEndOfStream() {
++  return DrainInternal(true);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> MediaChangeMonitor::DrainInternal(
++    bool aEndOfStream) {
+   AssertOnThread();
+   MOZ_RELEASE_ASSERT(!mDrainRequest.Exists());
+   mNeedKeyframe = true;
+   if (mDecoder) {
+-    return mDecoder->Drain();
++    return aEndOfStream ? mDecoder->DrainForEndOfStream()
++                        : mDecoder->Drain();
+   }
+   return DecodePromise::CreateAndResolve(DecodedData(), __func__);
+ }
+@@ -1343,7 +1353,7 @@ void MediaChangeMonitor::DrainThenFlushDecoder(MediaRawData* aPendingSample) {
+   MOZ_ASSERT(mDecoderInitialized);
+   RefPtr<MediaRawData> sample = aPendingSample;
+   RefPtr<MediaChangeMonitor> self = this;
+-  mDecoder->Drain()
++  mDecoder->DrainForEndOfStream()
+       ->Then(
+           GetCurrentSerialEventTarget(), __func__,
+           [self, sample, this](MediaDataDecoder::DecodedData&& aResults) {
+diff --git a/dom/media/platforms/wrappers/MediaChangeMonitor.h b/dom/media/platforms/wrappers/MediaChangeMonitor.h
+index 9aa56dc..7f2b1bf 100644
+--- a/dom/media/platforms/wrappers/MediaChangeMonitor.h
++++ b/dom/media/platforms/wrappers/MediaChangeMonitor.h
+@@ -34,6 +34,7 @@ class MediaChangeMonitor final
+   RefPtr<InitPromise> Init() override;
+   RefPtr<DecodePromise> Decode(MediaRawData* aSample) override;
+   RefPtr<DecodePromise> Drain() override;
++  RefPtr<DecodePromise> DrainForEndOfStream() override;
+   RefPtr<FlushPromise> Flush() override;
+   RefPtr<ShutdownPromise> Shutdown() override;
+   bool IsHardwareAccelerated(nsACString& aFailureReason) const override;
+@@ -100,6 +101,7 @@ class MediaChangeMonitor final
+   };
+
+  private:
++  RefPtr<DecodePromise> DrainInternal(bool aEndOfStream);
+   MediaChangeMonitor(PDMFactory* aPDMFactory,
+                      UniquePtr<CodecChangeMonitor>&& aCodecChangeMonitor,
+                      MediaDataDecoder* aDecoder,
+diff --git a/dom/media/platforms/wrappers/MediaDataDecoderProxy.cpp b/dom/media/platforms/wrappers/MediaDataDecoderProxy.cpp
+index dcb0725..41a38d5 100644
+--- a/dom/media/platforms/wrappers/MediaDataDecoderProxy.cpp
++++ b/dom/media/platforms/wrappers/MediaDataDecoderProxy.cpp
+@@ -59,14 +59,25 @@ RefPtr<MediaDataDecoder::FlushPromise> MediaDataDecoderProxy::Flush() {
+ }
+
+ RefPtr<MediaDataDecoder::DecodePromise> MediaDataDecoderProxy::Drain() {
++  return DrainInternal(false);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> MediaDataDecoderProxy::DrainForEndOfStream() {
++  return DrainInternal(true);
++}
++
++RefPtr<MediaDataDecoder::DecodePromise> MediaDataDecoderProxy::DrainInternal(
++    bool aEndOfStream) {
+   MOZ_ASSERT(!mIsShutdown);
+
++  auto drain = [self = RefPtr{this}, aEndOfStream] {
++    return aEndOfStream ? self->mProxyDecoder->DrainForEndOfStream()
++                        : self->mProxyDecoder->Drain();
++  };
+   if (!mProxyThread || mProxyThread->IsOnCurrentThread()) {
+-    return mProxyDecoder->Drain();
++    return drain();
+   }
+-  return InvokeAsync(mProxyThread, __func__, [self = RefPtr{this}] {
+-    return self->mProxyDecoder->Drain();
+-  });
++  return InvokeAsync(mProxyThread, __func__, std::move(drain));
+ }
+
+ RefPtr<ShutdownPromise> MediaDataDecoderProxy::Shutdown() {
+diff --git a/dom/media/platforms/wrappers/MediaDataDecoderProxy.h b/dom/media/platforms/wrappers/MediaDataDecoderProxy.h
+index 1fb5554..2aa97de 100644
+--- a/dom/media/platforms/wrappers/MediaDataDecoderProxy.h
++++ b/dom/media/platforms/wrappers/MediaDataDecoderProxy.h
+@@ -34,6 +34,7 @@ class MediaDataDecoderProxy
+   RefPtr<DecodePromise> DecodeBatch(
+       nsTArray<RefPtr<MediaRawData>>&& aSamples) override;
+   RefPtr<DecodePromise> Drain() override;
++  RefPtr<DecodePromise> DrainForEndOfStream() override;
+   RefPtr<FlushPromise> Flush() override;
+   RefPtr<ShutdownPromise> Shutdown() override;
+   bool IsHardwareAccelerated(nsACString& aFailureReason) const override;
+@@ -50,6 +51,7 @@ class MediaDataDecoderProxy
+   ~MediaDataDecoderProxy() = default;
+
+  private:
++  RefPtr<DecodePromise> DrainInternal(bool aEndOfStream);
+   // Set on construction and clear on the proxy thread if set.
+   RefPtr<MediaDataDecoder> mProxyDecoder;
+   const nsCOMPtr<nsISerialEventTarget> mProxyThread;

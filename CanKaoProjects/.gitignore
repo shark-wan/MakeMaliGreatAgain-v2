@@ -1,0 +1,4 @@
+# Reference repositories are independent Git clones; keep their contents out of the parent repository.
+/*/
+!/README.md
+!/.gitignore

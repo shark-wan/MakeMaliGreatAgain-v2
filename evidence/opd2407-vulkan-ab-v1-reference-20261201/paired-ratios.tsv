@@ -1,0 +1,13 @@
+round	metric	numerator	denominator	ratio
+1	submit_ns	panvk	stock	0.317509
+1	wait_ns	panvk	stock	3.724418
+1	wall_ns	panvk	stock	3.478581
+2	submit_ns	panvk	stock	0.334239
+2	wait_ns	panvk	stock	3.711656
+2	wall_ns	panvk	stock	3.442139
+3	submit_ns	panvk	stock	0.352242
+3	wait_ns	panvk	stock	3.742857
+3	wall_ns	panvk	stock	3.481923
+4	submit_ns	panvk	stock	0.326608
+4	wait_ns	panvk	stock	3.070941
+4	wall_ns	panvk	stock	2.863795

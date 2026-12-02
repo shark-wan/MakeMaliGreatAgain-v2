@@ -1,0 +1,19 @@
+[Unit]
+Description=Document portal for the Droidspaces Anland session
+After=mmga-droidspaces-desktop.service
+PartOf=mmga-droidspaces-desktop.service
+
+[Service]
+Type=exec
+User=mmga
+Group=mmga
+Environment=XDG_RUNTIME_DIR=/run/mmga-droidspaces-desktop/wayland
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/mmga-droidspaces-desktop/wayland/mmga-session-bus
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+NoNewPrivileges=no
+PrivateMounts=no
+TimeoutStartSec=10s
+ExecStartPre=/bin/sh -c 'until test -S /run/mmga-droidspaces-desktop/wayland/mmga-session-bus; do sleep 0.1; done'
+ExecStart=/usr/libexec/xdg-document-portal
+Restart=on-failure
+RestartSec=2s

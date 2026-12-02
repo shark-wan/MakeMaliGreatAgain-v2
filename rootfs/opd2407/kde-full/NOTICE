@@ -1,0 +1,9 @@
+Desktop package selection, Fcitx 5 defaults and the PipeWire RT portal
+workaround adapted from Goldzxcbug/Droidspaces-rootfs-Desktop-builder
+commit cdd638b15173427cb84055cabcb6466ee8ac4f75.
+
+The package selection is based on scripts/desktops/kde.sh. The Fcitx 5
+profile and Xwayland attachment are adapted from scripts/install-fcitx5.sh.
+The PipeWire workaround is from
+scripts/etc/pipewire/client.conf.d/90-droidspaces-portal-rt-workaround.conf.
+LICENSE-Goldzxcbug reproduces the upstream MIT license.

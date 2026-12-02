@@ -1,0 +1,26 @@
+--- a/src/gallium/targets/va/meson.build
++++ b/src/gallium/targets/va/meson.build
+@@ -65,6 +65,9 @@ else
+   libva_gallium = shared_library(
+     'gallium_drv_video',
+     'va_target.c',
++    c_args : with_termux_va_bridge and with_gallium_softpipe and not with_gallium_llvmpipe
++      ? ['-DMMGA_VA_FIXED_SOFTPIPE']
++      : [],
+     gnu_symbol_visibility : 'hidden',
+     link_args : [va_link_args, ld_args_gc_sections, ld_args_build_id],
+     include_directories : [
+--- a/src/gallium/auxiliary/target-helpers/sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/sw_helper.h
+@@ -74,7 +74,11 @@ sw_screen_create_vk(struct sw_winsys *winsys, const struct pipe_screen_config *conf
+ {
+    UNUSED bool only_sw = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+    const char *drivers[] = {
++#if defined(MMGA_VA_FIXED_SOFTPIPE)
++      (sw_vk ? "" : "softpipe"),
++#else
+       (sw_vk ? "" : debug_get_option("GALLIUM_DRIVER", "")),
++#endif
+ #if defined(GALLIUM_D3D12)
+       (sw_vk || only_sw) ? "" : "d3d12",
+ #endif

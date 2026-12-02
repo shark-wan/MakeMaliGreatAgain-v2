@@ -1,0 +1,221 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Anland 5.24: Compare BufferQueue depth in a separate Android package
+
+Base: SuperTurtleDev/anland 5.24 (715e8e08c246d0f1808a39c3d2d27e53d9ea8a30)
+Apply after 0001-consumer-select-pixel-dmabuf.patch.
+
+diff --git a/consumers/anland_v5/android_consumer/app/build.gradle b/consumers/anland_v5/android_consumer/app/build.gradle
+index 7b8a00e156fa6af15268d54e1607b18dedb2a55b..ea5cc5ec8d2fc063a241305e5ff5d7e69f65ee5e 100644
+--- a/consumers/anland_v5/android_consumer/app/build.gradle
++++ b/consumers/anland_v5/android_consumer/app/build.gradle
+@@ -2,40 +2,6 @@ plugins {
+     id 'com.android.application'
+ }
+
+-// Run a git command at configuration time, returning its trimmed stdout or a
+-// fallback when git isn't available (e.g. building from an exported tarball).
+-def gitOutput = { List<String> cmd, String fallback ->
+-    try {
+-        def stdout = new ByteArrayOutputStream()
+-        def result = exec {
+-            commandLine cmd
+-            standardOutput = stdout
+-            ignoreExitValue = true
+-        }
+-        if (result.exitValue != 0) return fallback
+-        def out = stdout.toString().trim()
+-        return out.isEmpty() ? fallback : out
+-    } catch (Exception ignored) {
+-        return fallback
+-    }
+-}
+-
+-// Short commit id of the source tree the APK was built from.
+-def gitCommitId = gitOutput(['git', 'rev-parse', '--short', 'HEAD'], "unknown")
+-// Branch the APK was built from, so a build of the Gold branch says so in its
+-// version rather than carrying a commit id nobody can place. Empty on a
+-// detached HEAD -- which is what CI checks out -- so that case falls back to
+-// the commit id, which is still the right answer there.
+-def gitBranch = gitOutput(['git', 'branch', '--show-current'], "")
+-def gitBuildId = gitBranch.isEmpty() ? gitCommitId : gitBranch
+-// Most recent tag reachable from HEAD (e.g. "5.20"), used as the versionName
+-// prefix so it tracks releases instead of a hardcoded number.
+-def gitTag = gitOutput(['git', 'describe', '--tags', '--abbrev=0'], "unknown")
+-// Number of commits reachable from HEAD, used as a monotonic versionCode.
+-def gitCommitCount = gitOutput(['git', 'rev-list', '--count', 'HEAD'], "1") as Integer
+-// "-dirty" when the working tree has uncommitted changes at build time.
+-def gitDirty = gitOutput(['git', 'status', '--porcelain'], "").isEmpty() ? "" : "-dirty"
+-
+ android {
+     namespace 'com.anland.consumer'
+     compileSdk 36
+@@ -45,11 +11,11 @@ android {
+     }
+
+     defaultConfig {
+-        applicationId "com.anland.consumer"
++        applicationId "com.anland.consumer.mmga.depth"
+         minSdk 30
+         targetSdk 36
+-        versionCode gitCommitCount
+-        versionName "${gitTag}-${gitBuildId}${gitDirty}"
++        versionCode 1
++        versionName "5.24-715e8e0-mmga-depth"
+
+         ndk {
+             abiFilters 'arm64-v8a'
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/AndroidManifest.xml b/consumers/anland_v5/android_consumer/app/src/main/AndroidManifest.xml
+index a8cfbc3187b2adec87000de4a3798d691444ef94..610c47bff8ab46e9f37c15e70f2253d8cb65cad6 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/AndroidManifest.xml
++++ b/consumers/anland_v5/android_consumer/app/src/main/AndroidManifest.xml
+@@ -1,6 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+-    package="com.anland.consumer">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+     <!-- Capture the device microphone to forward to the Linux producer. -->
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+@@ -15,7 +14,7 @@
+     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+     <application
+-        android:label="Anland"
++        android:label="Anland BufferQueue"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/MainActivity.java b/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/MainActivity.java
+index d2c17867e6d6bdbc9d63339cd6efbc38612f52e5..feb53470680a9291f0cf084a912bab6efe0c76a3 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/MainActivity.java
++++ b/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/MainActivity.java
+@@ -96,6 +96,7 @@ public class MainActivity extends Activity
+     // starts MainActivity with none, i.e. the default socket and window name "anland".
+     static final String EXTRA_SOCKET_PATH = "socket_path";
+     static final String EXTRA_WINDOW_NAME = "window_name";
++    private static final String EXTRA_BUFFER_DEPTH = "mmga_buffer_extra";
+     // This window's own native transport instance (its own consumer_state handle).
+     private Native mNative;
+     // Keep the listener strongly referenced for this window's entire lifetime.
+@@ -768,7 +769,14 @@ public class MainActivity extends Activity
+         // window name (task title). Read them before anything else so the dedup
+         // check below sees this window's target socket.
+         Intent launch = getIntent();
++        int bufferExtra = 2;
+         if (launch != null) {
++            bufferExtra = launch.getIntExtra(EXTRA_BUFFER_DEPTH, 2);
++            if (bufferExtra != 1 && bufferExtra != 2) {
++                Log.e(TAG, "mmga_buffer_extra must be 1 or 2");
++                finishAndRemoveTask();
++                return;
++            }
+             String sock = launch.getStringExtra(EXTRA_SOCKET_PATH);
+             if (sock != null && !sock.trim().isEmpty())
+                 mSocketOverride = sock.trim();
+@@ -806,7 +814,7 @@ public class MainActivity extends Activity
+         sInstance = this;
+
+         // Each window owns its own native pipeline.
+-        mNative = new Native();
++        mNative = new Native(bufferExtra);
+         SharedPreferences hdrPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+         hdrPrefs.registerOnSharedPreferenceChangeListener(hdrBrightnessListener);
+         applyHdrBrightness(hdrPrefs);
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/Native.java b/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/Native.java
+index 87213893478a9549f38f4b37482107c4b129a438..63b5ba712d1cb5c907fa42d093d74cb46b8b99e9 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/Native.java
++++ b/consumers/anland_v5/android_consumer/app/src/main/java/com/anland/consumer/Native.java
+@@ -18,8 +18,8 @@ import android.view.Surface;
+ public final class Native {
+     private long handle;
+
+-    public Native() {
+-        handle = nativeCreate();
++    public Native(int bufferExtra) {
++        handle = nativeCreate(bufferExtra);
+     }
+
+     /** Release the native instance. Idempotent; the object is unusable afterwards. */
+@@ -74,7 +74,7 @@ public final class Native {
+
+     // ---- native handle lifecycle + handle-taking entry points ----
+
+-    private static native long nativeCreate();
++    private static native long nativeCreate(int bufferExtra);
+     private static native void nativeDestroy(long handle);
+     private static native void nativeSetFocused(long handle, boolean focused);
+
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+index ce1d3d6a59578c06d31aa9ec2ef63c866e287eda..0e3276deb6526e04d8da4e707abf92756c1d83c5 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+@@ -84,6 +84,7 @@ struct consumer_state {
+     volatile bool need_reconnect;
+
+     int buf_count;
++    int buffer_extra;
+     int dmabuf_fds[MAX_COLLECT_BUFS];
+     struct buf_info dmabuf_infos[MAX_COLLECT_BUFS];
+     ANativeWindowBuffer *buf_anb[MAX_COLLECT_BUFS];
+@@ -1040,15 +1041,23 @@ static int do_connect(struct consumer_state *s)
+     }
+
+     int min_undequeued = 0;
+-    api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued);
+-    int total = min_undequeued + 2;
+-    if (total > MAX_COLLECT_BUFS)
+-        total = MAX_COLLECT_BUFS;
++    int query_rc = api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued);
++    if (query_rc != 0 || min_undequeued < 0 ||
++        min_undequeued > MAX_COLLECT_BUFS - s->buffer_extra) {
++        LOGE("buffer depth unavailable: query=%d min_undequeued=%d extra=%d cap=%d",
++             query_rc, min_undequeued, s->buffer_extra, MAX_COLLECT_BUFS);
++        return hdr_enabled ? reject_hdr_display(s, 2) : -1;
++    }
+
+-    if (api.setBufferCount(win, total) != 0) {
+-        LOGE("setBufferCount failed");
++    int total = min_undequeued + s->buffer_extra;
++    int count_rc = api.setBufferCount(win, total);
++    if (count_rc != 0) {
++        LOGE("setBufferCount failed: rc=%d min_undequeued=%d extra=%d total=%d",
++             count_rc, min_undequeued, s->buffer_extra, total);
+         return hdr_enabled ? reject_hdr_display(s, 2) : -1;
+     }
++    LOGI("buffer depth applied: min_undequeued=%d extra=%d total=%d",
++         min_undequeued, s->buffer_extra, total);
+
+     s->buf_count = total;
+     if (collect_dmabufs(s) < 0)
+@@ -1350,7 +1359,7 @@ static void copy_jstring(JNIEnv *env, jstring js, char *dst, size_t dstsz)
+ #define STATE(h) ((struct consumer_state *)(uintptr_t)(h))
+
+ JNIEXPORT jlong JNICALL
+-Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz)
++Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz, jint bufferExtra)
+ {
+     (void)env; (void)clazz;
+     struct consumer_state *s = calloc(1, sizeof(*s));
+@@ -1363,6 +1372,7 @@ Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz)
+     s->cfg_topapp_mode = 1;
+     s->cfg_hdr_sdr_white_nits = (int)ANLAND_HDR_SDR_WHITE_NITS;
+     s->cfg_hdr_content_gain_percent = (int)ANLAND_HDR_CONTENT_GAIN_DEFAULT_PERCENT;
++    s->buffer_extra = bufferExtra == 1 ? 1 : 2;
+     for (int i = 0; i < MAX_COLLECT_BUFS; i++)
+         s->dmabuf_fds[i] = -1;
+     strncpy(s->cfg_socket_path, "/data/local/tmp/display_daemon.sock",
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/res/xml/shortcuts.xml b/consumers/anland_v5/android_consumer/app/src/main/res/xml/shortcuts.xml
+index 5034298653f393d4a2acc34560f84f775aa9ba3b..d610a7e82c52228468b30747214907c2984bdffd 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/res/xml/shortcuts.xml
++++ b/consumers/anland_v5/android_consumer/app/src/main/res/xml/shortcuts.xml
+@@ -9,6 +9,6 @@
+             android:action="android.intent.action.MAIN"
+             android:category="android.intent.category.LAUNCHER"
+             android:targetClass="com.anland.consumer.SettingsActivity"
+-            android:targetPackage="com.anland.consumer"/>
++            android:targetPackage="com.anland.consumer.mmga.depth"/>
+     </shortcut>
+-</shortcuts>
+\ No newline at end of file
++</shortcuts>

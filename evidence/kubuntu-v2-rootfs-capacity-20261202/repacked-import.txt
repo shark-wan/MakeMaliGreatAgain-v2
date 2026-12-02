@@ -1,0 +1,14 @@
+source=published-verification/mmga-ubuntu2604-kde-arm64.tar.gz
+source_sha256=19432fce009f867f495c1b971f6a9b03febc007dac2803e12ee1cfef6c61304c
+candidate=mmga-ubuntu2604-kde-arm64-16g-candidate.tar.gz
+candidate_bytes=2108628277
+candidate_sha256=ba2cecb8d12c24fc98bbd9a4861cbea5c6b7ef9ff701c109daad0ca137163225
+gzip_options=-n -1
+first_tar_member=container.config
+preset_bytes=297->340
+added_config_field=use_sparse_image=1
+added_config_field=sparse_image_size_gb=16
+unchanged_tar_bytes=5433578496
+unchanged_tar_sha256=94a7036385f9b5d3111215ee968cc5b44c177a156cc7198ef8e8656098e07147
+first_65536_compressed_bytes_preset=matches
+device_import=pending

@@ -1,0 +1,267 @@
+diff --git a/security/sandbox/linux/SandboxFilter.cpp b/security/sandbox/linux/SandboxFilter.cpp
+index 24a9486..9850d2a 100644
+--- a/security/sandbox/linux/SandboxFilter.cpp
++++ b/security/sandbox/linux/SandboxFilter.cpp
+@@ -39,6 +39,7 @@
+ #include "SandboxInternal.h"
+ #include "SandboxLogging.h"
+ #include "SandboxOpenedFiles.h"
++#include "SandboxTermuxVA.h"
+ #include "mozilla/PodOperations.h"
+ #include "mozilla/ProcInfo_linux.h"
+ #include "mozilla/UniquePtr.h"
+@@ -47,6 +48,10 @@
+ #include "sandbox/linux/system_headers/linux_seccomp.h"
+ #include "sandbox/linux/system_headers/linux_syscalls.h"
+ 
++#ifdef MOZ_SANDBOX_TERMUX_VA_RDD
++#  include <linux/dma-heap.h>
++#endif
++
+ #if defined(GP_PLAT_amd64_linux) && defined(GP_ARCH_amd64) && \
+     defined(MOZ_USING_WASM_SANDBOXING)
+ #  include <asm/prctl.h>  // For ARCH_SET_GS
+@@ -1970,6 +1975,9 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
+   explicit RDDSandboxPolicy(SandboxBrokerClient* aBroker) {
+     mBroker = aBroker;
+     mMayCreateShmem = true;
++#ifdef MOZ_SANDBOX_TERMUX_VA_RDD
++    mBrokeredConnect = mBroker && TermuxVARDDEnabled();
++#endif
+   }
+ 
+ #ifndef ANDROID
+@@ -2024,6 +2032,11 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
+ #endif
+ 
+       case SYS_SOCKET:
++#ifdef MOZ_SANDBOX_TERMUX_VA_RDD
++        if (mBrokeredConnect) {
++          return SandboxPolicyCommon::EvaluateSocketCall(aCall, aHasArgs);
++        }
++#endif
+         // Hardware-accelerated decode uses EGL to manage hardware surfaces.
+         // When initialised it tries to connect to the Wayland server over a
+         // UNIX socket. It still works fine if it can't connect to Wayland, so
+@@ -2085,8 +2098,14 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
+ #endif  // defined(__aarch64__)
+ 
+         // Allow DRI and DMA-Buf for VA-API. Also allow V4L2 if enabled
+-        return If(shifted_type == kDrmType, Allow())
+-            .ElseIf(shifted_type == kDmaBufType, Allow())
++        auto allowed = AnyOf(shifted_type == kDrmType,
++                             shifted_type == kDmaBufType);
++#ifdef MOZ_SANDBOX_TERMUX_VA_RDD
++        if (mBrokeredConnect) {
++          allowed = AnyOf(allowed, request == DMA_HEAP_IOCTL_ALLOC);
++        }
++#endif
++        return If(allowed, Allow())
+ #ifdef MOZ_ENABLE_VULKAN_VIDEO
+             .ElseIf(shifted_type == kNvidiaRmType, Allow())
+ #endif
+diff --git a/security/sandbox/linux/SandboxTermuxVA.h b/security/sandbox/linux/SandboxTermuxVA.h
+new file mode 100644
+index 0000000..254f8ba
+--- /dev/null
++++ b/security/sandbox/linux/SandboxTermuxVA.h
+@@ -0,0 +1,34 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_SandboxTermuxVA_h
++#define mozilla_SandboxTermuxVA_h
++
++#if defined(__aarch64__) && defined(MOZ_ENABLE_VAAPI) && \
++    defined(MOZ_WAYLAND) && !defined(MOZ_ENABLE_V4L2)
++#  define MOZ_SANDBOX_TERMUX_VA_RDD
++
++#  include <cstring>
++
++#  include "prenv.h"
++
++namespace mozilla {
++
++inline constexpr char kTermuxVASocket[] = "/run/mmga-vaapi/termux-va.sock";
++inline constexpr char kTermuxVAMali[] = "/dev/mali0";
++inline constexpr char kTermuxVADmaHeap[] = "/dev/dma_heap/system";
++
++inline bool TermuxVARDDEnabled() {
++  const char* bridge = PR_GetEnv("TERMUX_VA_BRIDGE");
++  const char* control = PR_GetEnv("TERMUX_VA_SHM_ON_CONTROL");
++  const char* endpoint = PR_GetEnv("TERMUX_VA_SOCKET");
++  return bridge && std::strcmp(bridge, "1") == 0 && control &&
++         std::strcmp(control, "1") == 0 && endpoint &&
++         std::strcmp(endpoint, kTermuxVASocket) == 0;
++}
++
++}  // namespace mozilla
++#endif  // MOZ_SANDBOX_TERMUX_VA_RDD
++
++#endif  // mozilla_SandboxTermuxVA_h
+diff --git a/security/sandbox/linux/broker/SandboxBroker.cpp b/security/sandbox/linux/broker/SandboxBroker.cpp
+index efd502d..9fae808 100644
+--- a/security/sandbox/linux/broker/SandboxBroker.cpp
++++ b/security/sandbox/linux/broker/SandboxBroker.cpp
+@@ -1019,10 +1019,12 @@ void SandboxBroker::ThreadMain(void) {
+           break;
+ 
+         case SANDBOX_SOCKET_CONNECT:
+-        case SANDBOX_SOCKET_CONNECT_ABSTRACT:
+-          if (permissive || (perms & MAY_CONNECT) != 0) {
+-            openedFd = DoConnect(pathBuf, pathLen, req.mFlags,
+-                                 req.mOp == SANDBOX_SOCKET_CONNECT_ABSTRACT);
++        case SANDBOX_SOCKET_CONNECT_ABSTRACT: {
++          const bool isAbstract = req.mOp == SANDBOX_SOCKET_CONNECT_ABSTRACT;
++          const int allowed =
++              isAbstract ? MAY_CONNECT : (MAY_CONNECT | MAY_CONNECT_PATH);
++          if (permissive || (perms & allowed) != 0) {
++            openedFd = DoConnect(pathBuf, pathLen, req.mFlags, isAbstract);
+             if (openedFd >= 0) {
+               resp.mError = 0;
+             } else {
+@@ -1032,6 +1034,7 @@ void SandboxBroker::ThreadMain(void) {
+             AuditDenial(req.mOp, req.mFlags, req.mId, perms, pathBuf);
+           }
+           break;
++        }
+         default:
+           MOZ_CRASH("unreachable");
+       }
+diff --git a/security/sandbox/linux/broker/SandboxBroker.h b/security/sandbox/linux/broker/SandboxBroker.h
+index f97ff56..41fe72f 100644
+--- a/security/sandbox/linux/broker/SandboxBroker.h
++++ b/security/sandbox/linux/broker/SandboxBroker.h
+@@ -60,6 +60,8 @@ class SandboxBroker final : private SandboxBrokerCommon,
+     // access to ~/.config/ but still deny access to ~/.config/mozilla/.
+     // It will bypass other checks.
+     FORCE_DENY = 1 << 7,
++    // Allow filesystem Unix sockets without granting abstract names.
++    MAY_CONNECT_PATH = 1 << 8,
+   };
+   // Bitwise operations on enum values return ints, so just use int in
+   // the hash table type (and below) to avoid cluttering code with casts.
+diff --git a/security/sandbox/linux/broker/SandboxBrokerPolicyFactory.cpp b/security/sandbox/linux/broker/SandboxBrokerPolicyFactory.cpp
+index e101b60..7e6dd4a 100644
+--- a/security/sandbox/linux/broker/SandboxBrokerPolicyFactory.cpp
++++ b/security/sandbox/linux/broker/SandboxBrokerPolicyFactory.cpp
+@@ -5,6 +5,7 @@
+ #include "SandboxBrokerPolicyFactory.h"
+ #include "SandboxInfo.h"
+ #include "SandboxLogging.h"
++#include "SandboxTermuxVA.h"
+ 
+ #include "mozilla/Array.h"
+ #include "mozilla/ClearOnShutdown.h"
+@@ -1022,6 +1023,14 @@ SandboxBrokerPolicyFactory::GetRDDPolicy(int aPid) {
+   // server access, as of bug 1769499).
+   AddGLDependencies(policy.get());
+ 
++#ifdef MOZ_SANDBOX_TERMUX_VA_RDD
++  if (TermuxVARDDEnabled()) {
++    policy->AddPath(SandboxBroker::MAY_CONNECT_PATH, kTermuxVASocket);
++    policy->AddPath(rdwr, kTermuxVAMali);
++    policy->AddPath(rdonly, kTermuxVADmaHeap);
++  }
++#endif
++
+   // FFmpeg and GPU drivers may need general-case library loading
+   AddLdconfigPaths(policy.get());
+   AddLdLibraryEnvPaths(policy.get());
+diff --git a/security/sandbox/linux/gtest/TestBroker.cpp b/security/sandbox/linux/gtest/TestBroker.cpp
+index ea5f22e..f638ac2 100644
+--- a/security/sandbox/linux/gtest/TestBroker.cpp
++++ b/security/sandbox/linux/gtest/TestBroker.cpp
+@@ -8,6 +8,10 @@
+ #include "broker/SandboxBrokerUtils.h"
+ #include "SandboxBrokerClient.h"
+ 
++#include <cstddef>
++#include <cstdio>
++#include <cstring>
++
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -15,14 +19,18 @@
+ #include <sched.h>
+ #include <semaphore.h>
+ #include <sys/resource.h>
++#include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+ #include "mozilla/Atomics.h"
+ #include "mozilla/PodOperations.h"
++#include "mozilla/ScopeExit.h"
+ #include "mozilla/UniquePtr.h"
++#include "mozilla/UniquePtrExtensions.h"
+ #include "mozilla/ipc/FileDescriptor.h"
+ #include "nsIThreadManager.h"
+ 
+@@ -618,6 +626,61 @@ SandboxBrokerSigStress::DoSomething()
+ }
+ #endif
+ 
++#ifndef ANDROID
++TEST(SandboxBrokerMisc, ConnectFilesystemSocketOnly) {
++  char dir[] = "/tmp/mozilla-broker-socket.XXXXXX";
++  ASSERT_NE(nullptr, mkdtemp(dir));
++  const auto removeDir = MakeScopeExit([&] { rmdir(dir); });
++
++  sockaddr_un pathAddress{};
++  pathAddress.sun_family = AF_UNIX;
++  const int pathLength = snprintf(pathAddress.sun_path,
++                                  sizeof(pathAddress.sun_path), "%s/codec", dir);
++  ASSERT_GT(pathLength, 0);
++  ASSERT_LT(static_cast<size_t>(pathLength) + 1, sizeof(pathAddress.sun_path));
++  const socklen_t addrLength =
++      offsetof(sockaddr_un, sun_path) + pathLength + 1;
++
++  UniqueFileHandle pathListener{socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
++  ASSERT_TRUE(pathListener);
++  ASSERT_EQ(0, bind(pathListener.get(),
++                    reinterpret_cast<const sockaddr*>(&pathAddress),
++                    addrLength));
++  const auto removeSocket =
++      MakeScopeExit([&] { unlink(pathAddress.sun_path); });
++  ASSERT_EQ(0, listen(pathListener.get(), 1));
++
++  sockaddr_un abstractAddress{};
++  abstractAddress.sun_family = AF_UNIX;
++  memcpy(abstractAddress.sun_path + 1, pathAddress.sun_path, pathLength);
++  UniqueFileHandle abstractListener{
++      socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
++  ASSERT_TRUE(abstractListener);
++  ASSERT_EQ(0, bind(abstractListener.get(),
++                    reinterpret_cast<const sockaddr*>(&abstractAddress),
++                    addrLength));
++  ASSERT_EQ(0, listen(abstractListener.get(), 1));
++
++  auto policy = MakeUnique<SandboxBroker::Policy>();
++  policy->AddPath(SandboxBroker::MAY_CONNECT_PATH, pathAddress.sun_path);
++  ipc::FileDescriptor descriptor;
++  RefPtr<SandboxBroker> broker =
++      SandboxBroker::Create(std::move(policy), getpid(), descriptor);
++  ASSERT_TRUE(broker);
++  ASSERT_TRUE(descriptor.IsValid());
++  SandboxBrokerClient client(descriptor.TakePlatformHandle().release());
++
++  const int pathConnection =
++      client.Connect(&pathAddress, addrLength, SOCK_STREAM);
++  ASSERT_GE(pathConnection, 0);
++  UniqueFileHandle connected{pathConnection};
++  const int abstractConnection =
++      client.Connect(&abstractAddress, addrLength, SOCK_STREAM);
++  UniqueFileHandle denied{abstractConnection < 0 ? -1 : abstractConnection};
++  EXPECT_EQ(-EACCES, abstractConnection);
++}
++#endif  // !ANDROID
++
+ // Check for fd leaks when creating/destroying a broker instance (bug
+ // 1719391).
+ //

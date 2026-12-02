@@ -1,0 +1,39 @@
+--- a/third_party/libphonenumber/BUILD.gn
++++ b/third_party/libphonenumber/BUILD.gn
+@@ -85,11 +85,22 @@
+ # GetMetadata(). The decompressed buffer is owned by the returned
+ # MetadataBytes and freed once the singleton has parsed it; see
+ # gen_compressed_metadata.py and phonenumber_brotli.h.
+-_brotli_target = "//third_party/brotli:brotli($host_toolchain)"
+-_brotli_executable = get_label_info(_brotli_target, "root_out_dir") + "/" +
+-                     get_label_info(_brotli_target, "name")
+-if (host_os == "win") {
+-  _brotli_executable += ".exe"
++declare_args() {
++  # Debian's unbundle cross build may use the target toolchain for host tools.
++  mmga_use_system_brotli = false
++}
++
++if (mmga_use_system_brotli) {
++  _brotli_executable = "/usr/bin/brotli"
++  _brotli_deps = []
++} else {
++  _brotli_target = "//third_party/brotli:brotli($host_toolchain)"
++  _brotli_executable = get_label_info(_brotli_target, "root_out_dir") + "/" +
++                       get_label_info(_brotli_target, "name")
++  if (host_os == "win") {
++    _brotli_executable += ".exe"
++  }
++  _brotli_deps = [ _brotli_target ]
+ }
+ 
+ action("gen_lite_metadata_compressed") {
+@@ -113,7 +124,7 @@
+     "--symbol",
+     "kLiteMetadata",
+   ]
+-  deps = [ _brotli_target ]
++  deps = _brotli_deps
+ }
+ 
+ # Library used by clients that includes production metadata.

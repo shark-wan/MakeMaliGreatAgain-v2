@@ -1,0 +1,41 @@
+#version 450
+#ifndef MMGA_RECURRENCE_LOCAL_SIZE
+#define MMGA_RECURRENCE_LOCAL_SIZE 4
+#endif
+layout(local_size_x = MMGA_RECURRENCE_LOCAL_SIZE) in;
+layout(set = 0, binding = 0) buffer Data { uint values[]; };
+
+const uint LANES = 2048u;
+const uint STEPS = 256u;
+
+uint recurrence(uint value)
+{
+#ifdef MMGA_COMPUTE_UNROLL8
+    for (uint i = 0; i < STEPS; i += 8u) {
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+        value = value * 1664525u + 1013904223u;
+    }
+#else
+    for (uint i = 0; i < STEPS; ++i) {
+        value = value * 1664525u + 1013904223u;
+#ifdef MMGA_COMPUTE_NONLINEAR
+        value ^= value >> 13u;
+#endif
+    }
+#endif
+    return value;
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index < LANES)
+        return;
+    values[index] = recurrence(values[index - LANES]);
+}

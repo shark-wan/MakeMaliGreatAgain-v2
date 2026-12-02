@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 2 ]; then
+    printf 'usage: mmga-vaapi SOCKET COMMAND [ARG ...]\n' >&2
+    exit 2
+fi
+socket=$1
+shift
+case "$socket" in
+    /*) ;;
+    *) printf 'mmga-vaapi: socket path must be absolute\n' >&2; exit 2 ;;
+esac
+if [ ! -S "$socket" ]; then
+    printf 'mmga-vaapi: Unix socket unavailable: %s\n' "$socket" >&2
+    exit 1
+fi
+
+lib=/usr/lib/aarch64-linux-gnu/mmga-vaapi
+export LIBVA_DRIVER_NAME=termuxva LIBVA_DRIVERS_PATH="$lib/dri"
+export LD_PRELOAD="$lib/libtva_drm_shim_wayland.so${LD_PRELOAD:+ $LD_PRELOAD}"
+export TERMUX_VA_SOCKET="$socket" TERMUX_VA_BRIDGE=1 TERMUX_VA_GPU_BACKEND=sw
+exec "$@"

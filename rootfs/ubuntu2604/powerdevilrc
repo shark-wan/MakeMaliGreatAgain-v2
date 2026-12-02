@@ -1,0 +1,9 @@
+# Android controls display power for the Anland session.
+[AC][Display]
+TurnOffDisplayWhenIdle=false
+
+[Battery][Display]
+TurnOffDisplayWhenIdle=false
+
+[LowBattery][Display]
+TurnOffDisplayWhenIdle=false

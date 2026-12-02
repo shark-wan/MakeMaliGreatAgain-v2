@@ -1,0 +1,68 @@
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index 593f8b9..54cb355 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -639,11 +639,14 @@ set_define("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk)
+ set_config("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk)
+ set_define("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk)
+ 
+-@depends(target, toolkit_gtk)
+-def v4l2(target, toolkit_gtk):
++option("--disable-v4l2", help="Disable direct V4L2 video decoding")
++
++
++@depends(target, toolkit_gtk, "--disable-v4l2")
++def v4l2(target, toolkit_gtk, enabled):
+     # V4L2 decode is only used in GTK/Linux and generally only appears on
+     # embedded SOCs.
+-    if target.cpu in ("arm", "aarch64", "riscv64") and toolkit_gtk:
++    if enabled and toolkit_gtk and target.cpu in ("arm", "aarch64", "riscv64"):
+         return True
+ 
+ 
+diff --git a/widget/gtk/GfxInfo.cpp b/widget/gtk/GfxInfo.cpp
+index dd98bc7..1f4dcd2 100644
+--- a/widget/gtk/GfxInfo.cpp
++++ b/widget/gtk/GfxInfo.cpp
+@@ -727,7 +727,11 @@ void GfxInfo::GetDataVAAPI() {
+ 
+   int vaapiPipe = -1;
+   int vaapiPID = 0;
+-  const char* args[] = {"-d", mDrmRenderDevice.get(), nullptr};
++  const char* vaapiDevice = PR_GetEnv("MOZ_DRM_DEVICE");
++  if (!vaapiDevice || !*vaapiDevice) {
++    vaapiDevice = mDrmRenderDevice.get();
++  }
++  const char* args[] = {"-d", vaapiDevice, nullptr};
+   vaapiPID = FireTestProcess(VAAPI_PROBE_BINARY, &vaapiPipe, args);
+   if (!vaapiPID) {
+     return;
+@@ -1589,15 +1593,22 @@ nsresult GfxInfo::GetFeatureStatusImpl(
+     if (!StaticPrefs::media_hardware_video_decoding_enabled_AtStartup()) {
+       return ret;
+     }
+-    bool probeHWDecode =
+-        mIsAccelerated &&
+-        (*aStatus == nsIGfxInfo::FEATURE_STATUS_OK ||
+-         StaticPrefs::media_hardware_video_decoding_force_enabled_AtStartup());
+-    if (probeHWDecode) {
++    const bool forceDecode =
++        StaticPrefs::media_hardware_video_decoding_force_enabled_AtStartup();
++    const bool probeHWDecode =
++        *aStatus == nsIGfxInfo::FEATURE_STATUS_OK || forceDecode;
++    const char* vaapiDevice = PR_GetEnv("MOZ_DRM_DEVICE");
++    // A GPU behind Zink may use an EGL software device without a DRM node.
++    // Honor the explicit device used by DMABufDevice for this VA-API probe.
++    if (probeHWDecode &&
++        (mIsAccelerated || (forceDecode && vaapiDevice && *vaapiDevice))) {
+       GetDataVAAPI();
+-      GetDataV4L2();
+     } else {
+       mIsVAAPISupported = Some(false);
++    }
++    if (probeHWDecode && mIsAccelerated) {
++      GetDataV4L2();
++    } else {
+       mIsV4L2Supported = Some(false);
+     }
+     if (!mIsVAAPISupported.value() && !mIsV4L2Supported.value()) {

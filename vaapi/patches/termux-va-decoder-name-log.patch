@@ -1,0 +1,23 @@
+From: MMGA local bridge provenance
+Subject: [PATCH] daemon: log the selected MediaCodec decoder
+
+This reproduces the seven-line diagnostic delta observed in the local
+termux-va daemon binary. It is not part of termux-va commit
+8b3bb8dc87c6f018817da731d5642c644a13d39d.
+
+--- a/daemon/termux-va.c
++++ b/daemon/termux-va.c
+@@ -2305,6 +2305,13 @@
+         AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+
+     s->codec = AMediaCodec_createDecoderByType(s->mime);
++    if (s->codec) {
++        char *decoder_name = NULL;
++        if (AMediaCodec_getName(s->codec, &decoder_name) == AMEDIA_OK && decoder_name) {
++            fprintf(stderr, "MediaCodec decoder: %s\n", decoder_name);
++            AMediaCodec_releaseName(s->codec, decoder_name);
++        }
++    }
+     if (!s->codec) { dlog(0, "[%d] no available decoder: %s", s->id, s->mime); goto out_fmt; }
+
+     media_status_t st = AMediaCodec_configure(s->codec, fmt, NULL, NULL, 0);

@@ -1,0 +1,15 @@
+[Unit]
+Description=Expose the MediaTek DRM helper to MMGA inside Droidspaces
+ConditionPathExists=/run/droidspaces/container.config
+ConditionPathExists=/dev/mali0
+ConditionPathExists=/sys/class/drm/card0/dev
+After=systemd-tmpfiles-setup-dev.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mmga-opd2407-card0
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

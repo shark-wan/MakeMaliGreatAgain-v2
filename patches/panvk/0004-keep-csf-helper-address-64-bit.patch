@@ -1,0 +1,20 @@
+Subject: panvk/csf: keep the provoking-vertex helper address 64-bit
+
+On Android kbase the command stream buffer can reside above 4 GiB.
+Keep the full GPU address before moving it into the CSF register pair.
+The previous temporary truncated the address before cs_move64_to().
+
+Based on https://github.com/emir34-34/DroidDeck/commit/8f18a5ad
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2237,7 +2237,7 @@
+          uint32_t fn_idx = calc_fn_set_fbds_provoking_vertex_idx(cmdbuf);
+          uint32_t fn_stride =
+             dev->draw_ctx->fn_set_fbds_provoking_vertex_stride;
+-         uint32_t fn_addr =
++         uint64_t fn_addr =
+             dev->draw_ctx->fns_bo->addr.dev + fn_idx * fn_stride;
+          cs_move64_to(b, addr_reg, fn_addr);
+          cs_move32_to(b, length_reg, fn_stride);

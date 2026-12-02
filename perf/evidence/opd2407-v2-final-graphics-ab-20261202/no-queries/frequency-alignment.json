@@ -1,0 +1,626 @@
+[
+  {
+    "trial": "01-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1430532316468,
+    "last_fence_mono_ns": 1431182947853,
+    "total_submit_to_fence_ns": 85975843,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 28,
+      "GPU_DVFS__Frequency": 38,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 1
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 5,
+      "GPU_DVFS__Frequency": 2,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 4379000,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 45434613,
+          "304000": 1657545,
+          "344000": 1386532,
+          "463000": 2713923,
+          "582000": 3735385,
+          "661000": 977238,
+          "701000": 1553916,
+          "780000": 919853,
+          "820000": 1691762,
+          "884000": 2243000,
+          "948000": 2117615,
+          "1013000": 1232084,
+          "1045000": 2259916,
+          "1110000": 2043769,
+          "1174000": 2126077,
+          "1238000": 2028385,
+          "1303000": 1912846,
+          "1367000": 4004545,
+          "1400000": 1557839
+        }
+      }
+    }
+  },
+  {
+    "trial": "01-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1420409113391,
+    "last_fence_mono_ns": 1421080273314,
+    "total_submit_to_fence_ns": 88824922,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 12,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 0,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 3605231,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 85219691
+        }
+      }
+    }
+  },
+  {
+    "trial": "01-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1408767677698,
+    "last_fence_mono_ns": 1411012962313,
+    "total_submit_to_fence_ns": 85197307,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 15,
+      "GPU_DVFS__Frequency": 1,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 0,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 569538,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 84627769
+        }
+      }
+    }
+  },
+  {
+    "trial": "02-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1440579525084,
+    "last_fence_mono_ns": 1441254222854,
+    "total_submit_to_fence_ns": 90906154,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 24,
+      "GPU_DVFS__Frequency": 38,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 1
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 4,
+      "GPU_DVFS__Frequency": 2,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 3487616,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 67840845,
+          "852000": 823854,
+          "884000": 1636762,
+          "948000": 5405084,
+          "981000": 2139223,
+          "1045000": 2163769,
+          "1110000": 2237308,
+          "1174000": 918623,
+          "1206000": 1644685,
+          "1367000": 1132623,
+          "1400000": 1475762
+        }
+      }
+    }
+  },
+  {
+    "trial": "02-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1450647598931,
+    "last_fence_mono_ns": 1451287628393,
+    "total_submit_to_fence_ns": 92253308,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 1,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 1,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 92253308
+        }
+      }
+    }
+  },
+  {
+    "trial": "02-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1460798452701,
+    "last_fence_mono_ns": 1463016786317,
+    "total_submit_to_fence_ns": 86457156,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 22,
+      "GPU_DVFS__Frequency": 11,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 1
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 6,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 82049232,
+          "1238000": 627317,
+          "1271000": 1485607,
+          "1367000": 643163,
+          "1400000": 1651837
+        }
+      }
+    }
+  },
+  {
+    "trial": "03-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1482515295164,
+    "last_fence_mono_ns": 1483171693625,
+    "total_submit_to_fence_ns": 93795076,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 1,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 1,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 3475770,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 90319306
+        }
+      }
+    }
+  },
+  {
+    "trial": "03-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1472489991240,
+    "last_fence_mono_ns": 1473131338240,
+    "total_submit_to_fence_ns": 88605846,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 12,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 0,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 4203462,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 84402384
+        }
+      }
+    }
+  },
+  {
+    "trial": "03-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1492665673626,
+    "last_fence_mono_ns": 1494887176780,
+    "total_submit_to_fence_ns": 86612998,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 17,
+      "GPU_DVFS__Frequency": 1,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 1
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 2,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 86612998
+        }
+      }
+    }
+  },
+  {
+    "trial": "04-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1515979434320,
+    "last_fence_mono_ns": 1516633677627,
+    "total_submit_to_fence_ns": 90583923,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 12,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 4,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 5082834,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 85501089
+        }
+      }
+    }
+  },
+  {
+    "trial": "04-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1526027144166,
+    "last_fence_mono_ns": 1526697285013,
+    "total_submit_to_fence_ns": 86364696,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 12,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 2,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 606077,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 85758619
+        }
+      }
+    }
+  },
+  {
+    "trial": "04-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1504183992781,
+    "last_fence_mono_ns": 1506399556396,
+    "total_submit_to_fence_ns": 87060695,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 15,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 3,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 509846,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 86550849
+        }
+      }
+    }
+  },
+  {
+    "trial": "05-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1536148492706,
+    "last_fence_mono_ns": 1536805353321,
+    "total_submit_to_fence_ns": 90760845,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 0,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 90760845
+        }
+      }
+    }
+  },
+  {
+    "trial": "05-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1558063573015,
+    "last_fence_mono_ns": 1558709274322,
+    "total_submit_to_fence_ns": 85689229,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 5,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 85689229
+        }
+      }
+    }
+  },
+  {
+    "trial": "05-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1546279981091,
+    "last_fence_mono_ns": 1548510092706,
+    "total_submit_to_fence_ns": 89436618,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 16,
+      "GPU_DVFS__Frequency": 1,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 4,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 89436618
+        }
+      }
+    }
+  },
+  {
+    "trial": "06-kraid-off",
+    "frames": 30,
+    "first_submit_mono_ns": 1589843984093,
+    "last_fence_mono_ns": 1590494573709,
+    "total_submit_to_fence_ns": 93430003,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 0,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 93430003
+        }
+      }
+    }
+  },
+  {
+    "trial": "06-panvk",
+    "frames": 30,
+    "first_submit_mono_ns": 1568028852169,
+    "last_fence_mono_ns": 1568700581707,
+    "total_submit_to_fence_ns": 100811536,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 13,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 4,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 596846,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 100214690
+        }
+      }
+    }
+  },
+  {
+    "trial": "06-stock",
+    "frames": 30,
+    "first_submit_mono_ns": 1578044404170,
+    "last_fence_mono_ns": 1580249865093,
+    "total_submit_to_fence_ns": 87770003,
+    "trace_entries_overwritten": 0,
+    "trace_cpu_loss_counters": {
+      "commit overrun": 0,
+      "dropped events": 0,
+      "overrun": 0
+    },
+    "trace_event_counts": {
+      "gpu_frequency": 34,
+      "GPU_DVFS__Frequency": 43,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 1
+    },
+    "submit_to_fence_event_counts": {
+      "gpu_frequency": 11,
+      "GPU_DVFS__Frequency": 0,
+      "GPU_DVFS__Policy__Frame_based__Frequency": 0
+    },
+    "kbase_state_by_clock_index": {
+      "0": {
+        "unknown_ns": 0,
+        "idle_ns": 0,
+        "frequency_khz_ns": {
+          "265000": 65504386,
+          "383000": 1359708,
+          "423000": 1647600,
+          "542000": 1278862,
+          "582000": 1979292,
+          "780000": 1187631,
+          "820000": 1638907,
+          "884000": 1110247,
+          "916000": 1730061,
+          "1013000": 1112247,
+          "1045000": 1857830,
+          "1110000": 877939,
+          "1142000": 1693215,
+          "1271000": 823247,
+          "1303000": 1559600,
+          "1367000": 846170,
+          "1400000": 1563061
+        }
+      }
+    }
+  }
+]

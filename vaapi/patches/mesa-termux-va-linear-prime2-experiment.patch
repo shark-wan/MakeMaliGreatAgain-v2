@@ -1,0 +1,359 @@
+--- a/src/gallium/winsys/sw/null/null_sw_winsys.c
++++ b/src/gallium/winsys/sw/null/null_sw_winsys.c
+@@ -37,6 +37,26 @@
+
+ #include <stdio.h>
+
++#ifdef __linux__
++#include <fcntl.h>
++#include <stdint.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "drm-uapi/drm_fourcc.h"
++#include "pipe/p_state.h"
++#include "util/format/u_format.h"
++
++struct sw_displaytarget {
++   int fd;
++   size_t size;
++   uint8_t *map;
++   unsigned offset;
++   unsigned stride;
++};
++#endif
++
+ #include "util/format/u_formats.h"
+ #include "util/u_memory.h"
+ #include "frontend/sw_winsys.h"
+@@ -57,8 +77,12 @@
+                           struct sw_displaytarget *dt,
+                           unsigned flags )
+ {
+-   assert(0);
+-   return NULL;
++#ifdef __linux__
++   return dt->map + dt->offset;
++#else
++   assert(0);
++   return NULL;
++#endif
+ }
+
+
+@@ -66,7 +90,9 @@
+ null_sw_displaytarget_unmap(struct sw_winsys *ws,
+                             struct sw_displaytarget *dt )
+ {
+-   assert(0);
++#ifndef __linux__
++   assert(0);
++#endif
+ }
+
+
+@@ -74,7 +100,13 @@
+ null_sw_displaytarget_destroy(struct sw_winsys *winsys,
+                               struct sw_displaytarget *dt)
+ {
+-   assert(0);
++#ifdef __linux__
++   munmap(dt->map, dt->size);
++   close(dt->fd);
++   FREE(dt);
++#else
++   assert(0);
++#endif
+ }
+
+
+@@ -111,7 +143,52 @@
+                                   struct winsys_handle *whandle,
+                                   unsigned *stride)
+ {
+-   return NULL;
++#ifdef __linux__
++   if (whandle->type != WINSYS_HANDLE_TYPE_FD ||
++       whandle->modifier != DRM_FORMAT_MOD_LINEAR ||
++       (templat->format != PIPE_FORMAT_R8_UNORM &&
++        templat->format != PIPE_FORMAT_R8G8_UNORM &&
++        templat->format != PIPE_FORMAT_A8R8G8B8_UNORM &&
++        templat->format != PIPE_FORMAT_B8G8R8A8_UNORM) ||
++       templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
++       templat->depth0 != 1 || templat->array_size != 1 ||
++       !templat->width0 || !templat->height0 || !whandle->stride)
++      return NULL;
++
++   const uint64_t row_bytes = (uint64_t)templat->width0 *
++                              util_format_get_blocksize(templat->format);
++   const uint64_t bytes = (uint64_t)whandle->stride * templat->height0;
++   struct stat info;
++   if (row_bytes > whandle->stride || whandle->size > SIZE_MAX ||
++       whandle->offset > whandle->size || bytes > whandle->size - whandle->offset ||
++       fstat(whandle->handle, &info) < 0 || info.st_size < 0 ||
++       (uint64_t)info.st_size < whandle->size)
++      return NULL;
++
++   struct sw_displaytarget *dt = CALLOC_STRUCT(sw_displaytarget);
++   if (!dt)
++      return NULL;
++
++   dt->fd = fcntl(whandle->handle, F_DUPFD_CLOEXEC, 0);
++   if (dt->fd < 0) {
++      FREE(dt);
++      return NULL;
++   }
++
++   dt->size = whandle->size;
++   dt->offset = whandle->offset;
++   dt->stride = whandle->stride;
++   dt->map = mmap(NULL, dt->size, PROT_READ | PROT_WRITE, MAP_SHARED, dt->fd, 0);
++   if (dt->map == MAP_FAILED) {
++      close(dt->fd);
++      FREE(dt);
++      return NULL;
++   }
++   *stride = dt->stride;
++   return dt;
++#else
++   return NULL;
++#endif
+ }
+
+
+@@ -120,8 +197,22 @@
+                                  struct sw_displaytarget *dt,
+                                  struct winsys_handle *whandle)
+ {
++#ifdef __linux__
++   if (whandle->type != WINSYS_HANDLE_TYPE_FD)
++      return false;
++   const int fd = fcntl(dt->fd, F_DUPFD_CLOEXEC, 0);
++   if (fd < 0)
++      return false;
++   whandle->handle = fd;
++   whandle->stride = dt->stride;
++   whandle->offset = dt->offset;
++   whandle->size = dt->size;
++   whandle->modifier = DRM_FORMAT_MOD_LINEAR;
++   return true;
++#else
+    assert(0);
+    return false;
++#endif
+ }
+
+
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -1314,10 +1314,9 @@
+    return (int)alloc.fd;
+ }
+
+-/* Allocate a linear NV12 buffer backed by one dma-buf and import each plane
+- * as a separate Gallium resource with an explicit offset.  The resources
+- * intentionally have independent KGSL BO wrappers, but their exported FDs
+- * still refer to the same dma-buf file description. */
++/* Import linear surfaces from a single dma-buf. NV12 has independent Gallium
++ * resources for Y and UV that share the same file description. The softpipe
++ * RGB32 output pool needs only one packed resource. */
+ static struct pipe_video_buffer *
+ tva_create_contiguous_video_buffer(struct pipe_context *context,
+                                    const struct pipe_video_buffer *templat)
+@@ -1328,16 +1327,23 @@
+    enum pipe_format formats[VL_NUM_COMPONENTS] = {0};
+    struct pipe_resource res_templ;
+    enum pipe_video_chroma_format chroma;
+-   const unsigned page_size = 4096;
+-   unsigned y_stride, y_height, uv_height;
+-   size_t y_size, uv_size, uv_offset, total_size;
++   const unsigned nv12_plane_alignment = 4096;
++   uint64_t uv_offset = 0;
+    int dmabuf = -1;
+    struct pipe_video_buffer *result = NULL;
+
+-   if (!screen || !screen->resource_from_handle ||
+-       !templat || templat->buffer_format != PIPE_FORMAT_NV12 ||
+-       templat->interlaced)
++   if (!screen || !screen->resource_from_handle || !templat ||
++       templat->interlaced || !templat->width || !templat->height ||
++       templat->width > UINT_MAX - (VL_MACROBLOCK_WIDTH - 1) ||
++       templat->height > UINT_MAX - (VL_MACROBLOCK_HEIGHT - 1))
+       return NULL;
++
++   const bool nv12 = templat->buffer_format == PIPE_FORMAT_NV12;
++   if (!nv12 && (!tva_sw_backend_enabled() ||
++                 (templat->buffer_format != PIPE_FORMAT_A8R8G8B8_UNORM &&
++                  templat->buffer_format != PIPE_FORMAT_B8G8R8A8_UNORM)))
++      return NULL;
++   const unsigned plane_count = nv12 ? 2 : 1;
+
+    bridge_templ = *templat;
+    bridge_templ.bind |= PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+@@ -1346,39 +1352,46 @@
+    chroma = pipe_format_to_chroma_format(bridge_templ.buffer_format);
+
+    vl_get_video_buffer_formats(screen, bridge_templ.buffer_format, formats);
+-   if (formats[0] == PIPE_FORMAT_NONE || formats[1] == PIPE_FORMAT_NONE)
++   if (formats[0] == PIPE_FORMAT_NONE || (nv12 && formats[1] == PIPE_FORMAT_NONE))
+       return NULL;
+
+-   memset(&res_templ, 0, sizeof(res_templ));
+    vl_video_buffer_template(&res_templ, &bridge_templ, formats[0], 1, 1,
+                             PIPE_USAGE_DEFAULT, 0, chroma);
+-   y_stride = align(res_templ.width0 * util_format_get_blocksize(res_templ.format),
+-                    64);
+-   y_height = res_templ.height0;
+-
+-   vl_video_buffer_template(&res_templ, &bridge_templ, formats[1], 1, 1,
+-                            PIPE_USAGE_DEFAULT, 1, chroma);
+-   uv_height = res_templ.height0;
+-
+-   if (!y_stride || !y_height || !uv_height ||
+-       y_height > SIZE_MAX / y_stride ||
+-       uv_height > SIZE_MAX / y_stride)
++   const uint64_t row_bytes = (uint64_t)res_templ.width0 *
++                              util_format_get_blocksize(res_templ.format);
++   const uint64_t aligned_stride = align64(row_bytes, 64);
++   if (!row_bytes || aligned_stride > INT_MAX || !res_templ.height0)
+       return NULL;
+-
+-   y_size = (size_t)y_stride * y_height;
+-   uv_size = (size_t)y_stride * uv_height;
+-   uv_offset = align(y_size, page_size);
+-   if (uv_offset < y_size || uv_size > SIZE_MAX - uv_offset)
++   const unsigned stride = aligned_stride;
++
++   const uint64_t first_size = (uint64_t)stride * res_templ.height0;
++   if (first_size > UINT32_MAX)
+       return NULL;
+-   total_size = align(uv_offset + uv_size, page_size);
+-   if (total_size < uv_offset + uv_size || total_size > UINT32_MAX)
++   uint64_t used_size = first_size;
++   if (nv12) {
++      vl_video_buffer_template(&res_templ, &bridge_templ, formats[1], 1, 1,
++                               PIPE_USAGE_DEFAULT, 1, chroma);
++      const unsigned uv_height = res_templ.height0;
++      if (!uv_height)
++         return NULL;
++
++      uv_offset = align64(first_size, nv12_plane_alignment);
++      used_size = uv_offset + (uint64_t)stride * uv_height;
++   }
++
++   const long page_size = sysconf(_SC_PAGESIZE);
++   if (page_size <= 0 || !util_is_power_of_two_nonzero64(page_size) ||
++       used_size > UINT32_MAX)
++      return NULL;
++   const uint64_t total_size = align64(used_size, page_size);
++   if (total_size > UINT32_MAX || total_size > SIZE_MAX)
+       return NULL;
+
+    dmabuf = tva_alloc_dmabuf(total_size);
+    if (dmabuf < 0)
+       return NULL;
+
+-   for (unsigned plane = 0; plane < 2; plane++) {
++   for (unsigned plane = 0; plane < plane_count; plane++) {
+       const enum pipe_format format = formats[plane];
+       const size_t offset = plane ? uv_offset : 0;
+       int import_fd;
+@@ -1391,7 +1404,7 @@
+          .type = WINSYS_HANDLE_TYPE_FD,
+          .plane = plane,
+          .size = (uint64_t)total_size,
+-         .stride = y_stride,
++         .stride = stride,
+          .offset = offset,
+          .format = format,
+          .modifier = DRM_FORMAT_MOD_LINEAR,
+@@ -1411,12 +1424,13 @@
+    result = vl_video_buffer_create_ex2(context, &bridge_templ, resources);
+    if (!result)
+       goto fail;
+-   result->contiguous_planes = true;
++   result->contiguous_planes = nv12;
+    close(dmabuf);
+    if (getenv("DMD_VA_LOG"))
+-      fprintf(stderr, "tva: contiguous NV12 dmabuf=%d size=%zu y=%ux%u "
+-              "stride=%u uv_offset=%zu\n", dmabuf, total_size,
+-              bridge_templ.width, bridge_templ.height, y_stride, uv_offset);
++      fprintf(stderr, "tva: linear %s size=%zu dimensions=%ux%u "
++              "stride=%u uv_offset=%zu\n", util_format_short_name(templat->buffer_format),
++              (size_t)total_size, bridge_templ.width, bridge_templ.height,
++              stride, (size_t)uv_offset);
+    return result;
+
+ fail:
+@@ -4873,7 +4887,7 @@
+         }
+         fprintf(stderr, "tva: contiguous video buffer failed\n");
+         if (getenv("DMD_VA_LOG"))
+-            fprintf(stderr, "tva: contiguous NV12 allocation failed; "
++            fprintf(stderr, "tva: linear dma-buf allocation failed; "
+                     "falling back to separate plane resources\n");
+     }
+ #endif
+--- a/src/gallium/frontends/va/surface.c
++++ b/src/gallium/frontends/va/surface.c
+@@ -812,6 +812,12 @@
+    pscreen = VL_VA_PSCREEN(ctx);
+    drv = VL_VA_DRIVER(ctx);
+
++   if (!desc || desc->num_layers < 1 || desc->num_layers > VL_NUM_COMPONENTS ||
++       !desc->num_objects || desc->num_objects > ARRAY_SIZE(desc->objects) ||
++       surface->templat.width != desc->width ||
++       surface->templat.height != desc->height)
++      return VA_STATUS_ERROR_INVALID_PARAMETER;
++
+    if (getenv("DMD_VA_PROBE")) {
+       fprintf(stderr, "tva-va: import prime surface=%p type=%#x desc=%p "
+               "fourcc=%#x size=%ux%u objects=%u layers=%u\n",
+@@ -827,7 +833,7 @@
+          for (unsigned i = 0; i < desc->num_layers; i++) {
+             fprintf(stderr, "tva-va: import prime layer[%u] fmt=%#x planes=%u\n",
+                     i, desc->layers[i].drm_format, desc->layers[i].num_planes);
+-            for (unsigned j = 0; j < desc->layers[i].num_planes; j++)
++            for (unsigned j = 0; j < MIN2(desc->layers[i].num_planes, 4); j++)
+                fprintf(stderr, "tva-va: import prime layer[%u].plane[%u] obj=%u "
+                        "pitch=%u offset=%u\n", i, j,
+                        desc->layers[i].object_index[j],
+@@ -835,17 +841,6 @@
+          }
+       }
+    }
+-
+-   if (!desc || desc->num_layers >= 4 ||desc->num_objects == 0)
+-      return VA_STATUS_ERROR_INVALID_PARAMETER;
+-
+-   if (surface->templat.width != desc->width ||
+-       surface->templat.height != desc->height ||
+-       desc->num_layers < 1)
+-      return VA_STATUS_ERROR_INVALID_PARAMETER;
+-
+-   if (desc->num_layers > VL_NUM_COMPONENTS)
+-      return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    input_planes = 0;
+    for (unsigned i = 0; i < desc->num_layers; ++i) {
+@@ -887,7 +882,6 @@
+    memset(&whandle, 0, sizeof(struct winsys_handle));
+    whandle.type = WINSYS_HANDLE_TYPE_FD;
+    whandle.format = templat->buffer_format;
+-   whandle.modifier = desc->objects[0].drm_format_modifier;
+
+    // Create a resource for each plane.
+    memset(resources, 0, sizeof resources);
+@@ -910,7 +904,10 @@
+                                                           desc->height);
+          whandle.stride = desc->layers[layer].pitch[layer_plane];
+          whandle.offset = desc->layers[layer].offset[layer_plane];
+-         whandle.handle = desc->objects[desc->layers[layer].object_index[layer_plane]].fd;
++         const unsigned object = desc->layers[layer].object_index[layer_plane];
++         whandle.handle = desc->objects[object].fd;
++         whandle.size = desc->objects[object].size;
++         whandle.modifier = desc->objects[object].drm_format_modifier;
+          whandle.plane = plane;
+
+          resources[plane] = pscreen->resource_from_handle(pscreen, &res_templ, &whandle,

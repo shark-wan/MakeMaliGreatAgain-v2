@@ -1,0 +1,384 @@
+diff --git a/src/api.cpp b/src/api.cpp
+index 8daa544..da9c198 100644
+--- a/src/api.cpp
++++ b/src/api.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+
+ #include "cl_headers.hpp"
++#include "enqueue_trace.hpp"
+ #include "icd.hpp"
+ #include "image_format.hpp"
+ #include "init.hpp"
+@@ -4115,6 +4116,8 @@ cl_int cvk_enqueue_ndrange_kernel(
+     const size_t* global_work_offset, const size_t* global_work_size,
+     const size_t* local_work_size, cl_uint num_events_in_wait_list,
+     const cl_event* event_wait_list, cl_event* event) {
++    mmga_enqueue_trace::enqueue trace(event != nullptr);
++    mmga_enqueue_trace::measure validation(mmga_enqueue_trace::validation);
+
+     // TODO check that it's a host command queue
+     if (!is_valid_command_queue(command_queue)) {
+@@ -4249,7 +4252,10 @@ cl_int cvk_enqueue_ndrange_kernel(
+         }
+     }
+
++    validation.stop();
++    mmga_enqueue_trace::measure command(mmga_enqueue_trace::command);
+     auto cmd = new cvk_command_kernel(command_queue, kernel, dims, ndrange);
++    command.stop();
+
+     return command_queue->enqueue_command_with_deps(
+         cmd, num_events_in_wait_list, event_wait_list, event);
+diff --git a/src/enqueue_trace.hpp b/src/enqueue_trace.hpp
+new file mode 100644
+index 0000000..66be923
+--- /dev/null
++++ b/src/enqueue_trace.hpp
+@@ -0,0 +1,142 @@
++// Diagnostic-only CPU timers for clEnqueueNDRangeKernel and clEnqueueTask.
++#pragma once
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <vector>
++
++#include <unistd.h>
++
++namespace mmga_enqueue_trace {
++
++enum phase {
++    validation, command, data_dependencies, queue_lock, command_buffer_begin,
++    pool_lock, descriptors, specialization, pipeline, vulkan_recording,
++    barrier, queued_timestamp, batch_end, early_flush, descriptor_alloc,
++    descriptor_update, phase_count
++};
++
++enum action { descriptor_reuse, pipeline_hit, query_pool, action_count };
++
++inline unsigned long long now(clockid_t clock) {
++    timespec time{};
++    clock_gettime(clock, &time);
++    return static_cast<unsigned long long>(time.tv_sec) * 1000000000ULL +
++           time.tv_nsec;
++}
++
++struct sample {
++    unsigned long long begin_ns, wall_ns, thread_cpu_ns;
++    int event_requested;
++    std::array<unsigned long long, phase_count> elapsed{};
++    std::array<unsigned, action_count> actions{};
++};
++
++inline constexpr size_t max_samples = 8192;
++
++struct buffer {
++    std::vector<sample> samples;
++    unsigned dropped = 0;
++
++    buffer() { samples.reserve(max_samples); }
++
++    ~buffer() {
++        auto tid = static_cast<long>(gettid());
++        std::fprintf(stderr, "MMGA_ENQUEUE_COLUMNS=%ld,begin_ns,wall_ns,thread_cpu_ns,"
++                             "event_requested,validation,command,data_dependencies,"
++                             "queue_lock,command_buffer_begin,pool_lock,descriptors,"
++                             "specialization,pipeline,vulkan_recording,barrier,"
++                             "queued_timestamp,batch_end,early_flush,"
++                             "descriptor_alloc,descriptor_update,"
++                             "descriptor_reuse,pipeline_hit,query_pool\n", tid);
++        for (const auto& entry : samples) {
++            std::fprintf(stderr,
++                         "MMGA_ENQUEUE=%ld,%llu,%llu,%llu,%d,"
++                         "%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
++                         "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
++                         "%u,%u,%u\n",
++                         tid, entry.begin_ns, entry.wall_ns, entry.thread_cpu_ns,
++                         entry.event_requested, entry.elapsed[validation],
++                         entry.elapsed[command], entry.elapsed[data_dependencies],
++                         entry.elapsed[queue_lock], entry.elapsed[command_buffer_begin],
++                         entry.elapsed[pool_lock], entry.elapsed[descriptors],
++                         entry.elapsed[specialization], entry.elapsed[pipeline],
++                         entry.elapsed[vulkan_recording], entry.elapsed[barrier],
++                         entry.elapsed[queued_timestamp], entry.elapsed[batch_end],
++                         entry.elapsed[early_flush], entry.elapsed[descriptor_alloc],
++                         entry.elapsed[descriptor_update], entry.actions[descriptor_reuse],
++                         entry.actions[pipeline_hit], entry.actions[query_pool]);
++        }
++        std::fprintf(stderr, "MMGA_ENQUEUE_DROPPED=%ld,%u\n", tid, dropped);
++    }
++};
++
++inline thread_local sample* active = nullptr;
++
++class enqueue {
++public:
++    explicit enqueue(bool event_requested) : previous(active) {
++        static const bool enabled = [] {
++            const auto* value = std::getenv("MMGA_CLVK_ENQUEUE_TRACE");
++            return value && value[0] == '1' && value[1] == '\0';
++        }();
++        if (!enabled) {
++            return;
++        }
++        static thread_local buffer output;
++        if (output.samples.size() == max_samples) {
++            ++output.dropped;
++            active = nullptr;
++            return;
++        }
++        active = &output.samples.emplace_back();
++        active->event_requested = event_requested;
++        active->begin_ns = now(CLOCK_MONOTONIC);
++        cpu_begin = now(CLOCK_THREAD_CPUTIME_ID);
++    }
++
++    ~enqueue() {
++        if (active) {
++            active->thread_cpu_ns = now(CLOCK_THREAD_CPUTIME_ID) - cpu_begin;
++            active->wall_ns = now(CLOCK_MONOTONIC) - active->begin_ns;
++        }
++        active = previous;
++    }
++
++private:
++    sample* previous;
++    unsigned long long cpu_begin = 0;
++};
++
++class measure {
++public:
++    explicit measure(phase stage) : entry(active), stage(stage) {
++        if (entry) {
++            start = now(CLOCK_MONOTONIC);
++        }
++    }
++
++    ~measure() { stop(); }
++
++    void stop() {
++        if (entry) {
++            entry->elapsed[stage] += now(CLOCK_MONOTONIC) - start;
++            entry = nullptr;
++        }
++    }
++
++private:
++    sample* entry;
++    phase stage;
++    unsigned long long start = 0;
++};
++
++inline void count(action step) {
++    if (active) {
++        ++active->actions[step];
++    }
++}
++
++} // namespace mmga_enqueue_trace
+diff --git a/src/kernel.cpp b/src/kernel.cpp
+index b3e80ef..d30ea79 100644
+--- a/src/kernel.cpp
++++ b/src/kernel.cpp
+@@ -18,6 +18,7 @@
+ #include "clspv/Sampler.h"
+
+ #include "device.hpp"
++#include "enqueue_trace.hpp"
+ #include "kernel.hpp"
+ #include "memory.hpp"
+
+@@ -263,13 +264,16 @@ bool cvk_kernel_argument_values::setup_descriptor_sets() {
+
+     // Do nothing if these argument values have already been used in an enqueue
+     if (m_is_enqueued) {
++        mmga_enqueue_trace::count(mmga_enqueue_trace::descriptor_reuse);
+         return true;
+     }
+
+     // Allocate descriptor sets
++    mmga_enqueue_trace::measure allocation(mmga_enqueue_trace::descriptor_alloc);
+     if (!m_entry_point->allocate_descriptor_sets(descriptor_sets())) {
+         return false;
+     }
++    allocation.stop();
+     VkDescriptorSet* ds = descriptor_sets();
+
+     // Make enough space to store all descriptor write structures
+@@ -541,6 +545,7 @@ bool cvk_kernel_argument_values::setup_descriptor_sets() {
+     m_is_enqueued = true;
+
+     // Write descriptors to device
++    mmga_enqueue_trace::measure update(mmga_enqueue_trace::descriptor_update);
+     vkUpdateDescriptorSets(dev, static_cast<uint32_t>(descriptor_writes.size()),
+                            descriptor_writes.data(), 0, nullptr);
+
+diff --git a/src/program.cpp b/src/program.cpp
+index c2f4efa..abe8e43 100644
+--- a/src/program.cpp
++++ b/src/program.cpp
+@@ -42,6 +42,7 @@
+ #include "spirv/unified1/spirv.hpp"
+
+ #include "config.hpp"
++#include "enqueue_trace.hpp"
+ #include "init.hpp"
+ #include "log.hpp"
+ #include "program.hpp"
+@@ -2315,6 +2316,7 @@ cvk_entry_point::create_pipeline(const cvk_spec_constant_map& spec_constants,
+
+     // Check for a cached pipeline using the same specialization constants
+     if (m_pipelines.count(spec_constants)) {
++        mmga_enqueue_trace::count(mmga_enqueue_trace::pipeline_hit);
+         VkPipeline pipeline = m_pipelines.at(spec_constants);
+         cvk_info("reusing pipeline %p for kernel %s", pipeline, m_name.c_str());
+         return pipeline;
+diff --git a/src/queue.cpp b/src/queue.cpp
+index d07e095..86955f3 100644
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -17,6 +17,7 @@
+ #include <unordered_set>
+
+ #include "config.hpp"
++#include "enqueue_trace.hpp"
+ #include "init.hpp"
+ #include "memory.hpp"
+ #include "queue.hpp"
+@@ -177,13 +178,17 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+     cl_int err;
+
+     // Enqueue data movement/consistency commands if needed
++    mmga_enqueue_trace::measure dependencies(mmga_enqueue_trace::data_dependencies);
+     err = satisfy_data_dependencies(cmd);
++    dependencies.stop();
+     if (err != CL_SUCCESS) {
+         return err;
+     }
+
+     // Enqueue the command
++    mmga_enqueue_trace::measure queue_lock(mmga_enqueue_trace::queue_lock);
+     std::lock_guard<std::mutex> lock(m_lock);
++    queue_lock.stop();
+     if (cmd->can_be_batched()) {
+         if (!m_command_batch) {
+             // Create a new command batch
+@@ -201,6 +206,7 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+         if (m_command_batch->batch_size() >= m_max_cmd_batch_size ||
+             (m_nb_batch_in_flight == 0 &&
+              m_command_batch->batch_size() >= m_max_first_cmd_batch_size)) {
++            mmga_enqueue_trace::measure batch_end(mmga_enqueue_trace::batch_end);
+             if ((err = end_current_command_batch()) != CL_SUCCESS) {
+                 return err;
+             }
+@@ -226,8 +232,11 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+     cvk_debug_fn("enqueued command %p (%s), event %p", cmd,
+                  cl_command_type_to_string(cmd->type()), cmd->event());
+
+-    cmd->event()->set_profiling_info_from_monotonic_clock(
+-        CL_PROFILING_COMMAND_QUEUED);
++    {
++        mmga_enqueue_trace::measure queued(mmga_enqueue_trace::queued_timestamp);
++        cmd->event()->set_profiling_info_from_monotonic_clock(
++            CL_PROFILING_COMMAND_QUEUED);
++    }
+
+     if (event != nullptr) {
+         // The event will be returned to the app, retain it for the user
+@@ -246,6 +255,7 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+     if (group_size >= m_max_cmd_group_size ||
+         (m_nb_group_in_flight == 0 &&
+          group_size >= m_max_first_cmd_group_size)) {
++        mmga_enqueue_trace::measure flush(mmga_enqueue_trace::early_flush);
+         return flush_no_lock();
+     }
+
+@@ -750,6 +760,7 @@ cl_int cvk_command_kernel::dispatch_uniform_region_within_vklimits(
+               region.lws[1], region.lws[2], region.offset[0], region.offset[1],
+               region.offset[2]);
+
++    mmga_enqueue_trace::measure specialization(mmga_enqueue_trace::specialization);
+     // Calculate number of workgroups for region
+     std::array<uint32_t, 3> num_workgroups;
+     for (cl_uint i = 0; i < 3; i++) {
+@@ -829,12 +840,16 @@ cl_int cvk_command_kernel::dispatch_uniform_region_within_vklimits(
+         specConstants[offset_id] = m_ndrange.offset[2];
+     }
+
++    specialization.stop();
++    mmga_enqueue_trace::measure pipeline(mmga_enqueue_trace::pipeline);
+     m_pipeline = m_kernel->create_pipeline(specConstants, subgroup_size);
++    pipeline.stop();
+
+     if (m_pipeline == VK_NULL_HANDLE) {
+         return CL_OUT_OF_RESOURCES;
+     }
+
++    mmga_enqueue_trace::measure recording(mmga_enqueue_trace::vulkan_recording);
+     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                       m_pipeline);
+
+@@ -1062,6 +1077,7 @@ cvk_command_kernel::build_batchable_inner(cvk_command_buffer& command_buffer) {
+     // TODO CL_INVALID_KERNEL_ARGS if the kernel argument values have not been
+     // specified.
+
++    mmga_enqueue_trace::measure descriptors(mmga_enqueue_trace::descriptors);
+     m_argument_values = m_kernel->argument_values();
+     m_argument_values->retain_resources();
+
+@@ -1072,6 +1088,8 @@ cvk_command_kernel::build_batchable_inner(cvk_command_buffer& command_buffer) {
+         return CL_OUT_OF_RESOURCES;
+     }
+
++    descriptors.stop();
++
+     // Setup printf buffer descriptor if needed
+     if (m_kernel->program()->uses_printf()) {
+         // Create and initialize the printf buffer
+@@ -1113,6 +1131,7 @@ cvk_command_kernel::build_batchable_inner(cvk_command_buffer& command_buffer) {
+         return err;
+     }
+
++    mmga_enqueue_trace::measure barrier(mmga_enqueue_trace::barrier);
+     // Synchronise wrt to memory and other commands
+     VkMemoryBarrier memoryBarrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, // sType
+                                      nullptr,                          // pNext
+@@ -1196,6 +1215,7 @@ cl_int cvk_command_batchable::build(cvk_command_buffer& command_buffer,
+         m_queue->profiling_on_device();
+
+     if (profile_on_device) {
++        mmga_enqueue_trace::count(mmga_enqueue_trace::query_pool);
+         auto vkdev = m_queue->device()->vulkan_device();
+         auto res = vkCreateQueryPool(vkdev, &query_pool_create_info, nullptr,
+                                      &m_query_pool);
+diff --git a/src/queue.hpp b/src/queue.hpp
+index 795af6f..fb8cacd 100644
+--- a/src/queue.hpp
++++ b/src/queue.hpp
+@@ -18,6 +18,7 @@
+ #include <memory>
+
+ #include "config.hpp"
++#include "enqueue_trace.hpp"
+ #include "event.hpp"
+ #include "init.hpp"
+ #include "kernel.hpp"
+@@ -884,13 +885,16 @@ struct cvk_command_batch : public cvk_command {
+
+     cl_int add_command(cvk_command_batchable* cmd, bool event_requested) {
+         if (!m_command_buffer) {
++            mmga_enqueue_trace::measure begin(mmga_enqueue_trace::command_buffer_begin);
+             // Create command buffer and start recording on first call
+             m_command_buffer = std::make_unique<cvk_command_buffer>(m_queue);
+             if (!m_command_buffer->begin()) {
+                 return CL_OUT_OF_RESOURCES;
+             }
+         }
++        mmga_enqueue_trace::measure pool_lock(mmga_enqueue_trace::pool_lock);
+         cvk_command_pool_lock_holder lock(m_queue);
++        pool_lock.stop();
+
+         cl_int ret = cmd->build(*m_command_buffer, event_requested);
+         if (ret != CL_SUCCESS) {

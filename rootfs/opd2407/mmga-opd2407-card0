@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+device=/dev/dri/card0
+driver=$(readlink /sys/class/drm/card0/device/driver)
+test "${driver##*/}" = mediatek-drm
+read -r dev < /sys/class/drm/card0/dev
+case "$dev" in
+    226:[0-9]|226:[0-9][0-9]|226:[0-9][0-9][0-9]) ;;
+    *) exit 1 ;;
+esac
+minor=${dev#*:}
+if [ -e "$device" ] || [ -L "$device" ]; then
+    test -c "$device"
+    test "$(stat -c '%t:%T' "$device")" = "$(printf 'e2:%x' "$minor")"
+    exit
+fi
+
+# Droidspaces mounts a guest-local /dev before handing off to systemd.
+test -c /dev/mali0
+test "$(findmnt -n -o FSTYPE --mountpoint /dev)" = tmpfs
+install -d -m 0755 /dev/dri
+mknod -m 0660 "$device" c 226 "$minor"
+chgrp 786 "$device"

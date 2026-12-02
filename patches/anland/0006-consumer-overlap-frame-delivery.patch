@@ -1,0 +1,419 @@
+Subject: Anland 5.24: Overlap one render with verified BufferQueue delivery
+
+Keep at most one additional frame in flight across the producer channel.
+Validate both synchronization fences before buffers change owners.
+
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h b/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
+index 1abeb6b..dc81b0a 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
+@@ -103,7 +103,10 @@ typedef int (*pfn_ANativeWindow_dequeueBuffer)(ANativeWindow *, ANativeWindowBuf
+ typedef int (*pfn_ANativeWindow_queueBuffer)(ANativeWindow *, ANativeWindowBuffer *, int fenceFd);
+ typedef int (*pfn_ANativeWindow_cancelBuffer)(ANativeWindow *, ANativeWindowBuffer *, int fenceFd);
+ 
++typedef int (*pfn_ANativeWindow_setDequeueTimeout)(ANativeWindow *, int64_t);
++
+ struct anw_api {
++    pfn_ANativeWindow_setDequeueTimeout setDequeueTimeout;
+     pfn_ANativeWindow_setBufferCount setBufferCount;
+     pfn_ANativeWindow_query          query;
+     pfn_ANativeWindow_dequeueBuffer  dequeueBuffer;
+@@ -117,6 +120,8 @@ static inline int anw_api_load(struct anw_api *api)
+     if (!lib)
+         return -1;
+ 
++    api->setDequeueTimeout = (pfn_ANativeWindow_setDequeueTimeout)
++        dlsym(lib, "ANativeWindow_setDequeueTimeout");
+     api->setBufferCount = (pfn_ANativeWindow_setBufferCount) dlsym(lib, "ANativeWindow_setBufferCount");
+     api->query          = (pfn_ANativeWindow_query)          dlsym(lib, "ANativeWindow_query");
+     api->dequeueBuffer  = (pfn_ANativeWindow_dequeueBuffer)  dlsym(lib, "ANativeWindow_dequeueBuffer");
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+index d831e19..236eb9e 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+@@ -94,6 +94,7 @@ struct consumer_state {
+     ANativeWindowBuffer *buf_anb[MAX_COLLECT_BUFS];
+     uint64_t buffer_queued_at_ns[MAX_COLLECT_BUFS];
+     struct consumer_pacing pacing;
++    bool pipeline_frames;
+ 
+     int screen_w;
+     int screen_h;
+@@ -337,20 +338,29 @@ static int queue_surface_buffer(struct consumer_state *s,
+     return rc;
+ }
+ 
+-static int wait_sync_fence(int fd, const atomic_bool *running)
++/* 1 means complete, 0 means pending, -1 means invalid or failed. */
++static int sync_fence_status(int fd)
+ {
+-    if (wait_frame_fd(fd, running) < 0)
+-        return -1;
+-
+-    /* An errored sync_file can also wake poll(). Verify successful completion. */
+     struct sync_file_info info = {0};
+     if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) < 0)
+         return -1;
+-    if (info.status <= 0) {
+-        errno = info.status < 0 ? -info.status : EIO;
++    if (info.status < 0) {
++        errno = -info.status;
+         return -1;
+     }
+-    return 0;
++    return info.status > 0;
++}
++
++static int wait_sync_fence(int fd, const atomic_bool *running)
++{
++    if (wait_frame_fd(fd, running) < 0)
++        return -1;
++
++    /* An errored sync_file can also wake poll(). Verify successful completion. */
++    int status = sync_fence_status(fd);
++    if (status == 0)
++        errno = EIO;
++    return status > 0 ? 0 : -1;
+ }
+ 
+ static bool is_dma_buf(int fd)
+@@ -379,13 +389,20 @@ static int collect_dmabufs(struct consumer_state *s)
+ 
+     LOGI("collecting %d dma-bufs via dequeue/queue", target);
+ 
++    unsigned waits = 0;
+     for (int attempt = 0; s->running && attempt < target * 4 && found < target; attempt++) {
+         ANativeWindowBuffer *anb = NULL;
+         int fence = -1;
+-        if (api.dequeueBuffer(win, &anb, &fence) != 0 || !anb) {
+-            LOGE("dequeueBuffer failed on attempt %d", attempt);
++        int dq = api.dequeueBuffer(win, &anb, &fence);
++        if (dq != 0 || !anb) {
+             if (fence >= 0)
+                 close(fence);
++            if (s->pipeline_frames && (dq == -ETIMEDOUT || dq == -EAGAIN) && waits++ < 50) {
++                --attempt;
++                usleep(2000);
++                continue;
++            }
++            LOGE("dequeueBuffer failed on attempt %d: %d", attempt, dq);
+             break;
+         }
+         if (fence >= 0) {
+@@ -1103,11 +1120,15 @@ static int do_connect(struct consumer_state *s)
+         return hdr_enabled ? reject_hdr_display(s, 2) : -1;
+     }
+ 
++    /* Allow one extra dequeued slot to overlap KWin submission with the
++     * preceding GPU fence. A zero timeout keeps speculative dequeue bounded. */
+     int min_undequeued = 0;
+-    api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued);
+-    int total = min_undequeued + 1;
+-    if (total > MAX_COLLECT_BUFS)
+-        total = MAX_COLLECT_BUFS;
++    if (api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued) != 0 ||
++        min_undequeued < 0 || min_undequeued >= MAX_COLLECT_BUFS)
++        return hdr_enabled ? reject_hdr_display(s, 2) : -1;
++    s->pipeline_frames = min_undequeued + 2 <= MAX_COLLECT_BUFS &&
++        api.setDequeueTimeout && api.setDequeueTimeout(win, 0) == 0;
++    int total = min_undequeued + (s->pipeline_frames ? 2 : 1);
+ 
+     if (api.setBufferCount(win, total) != 0) {
+         LOGE("setBufferCount failed");
+@@ -1279,9 +1300,100 @@ static void on_exit_fallback(void *userdata)
+     (*g_jvm)->DetachCurrentThread(g_jvm);
+ }
+ 
++struct submitted_frame {
++    ANativeWindowBuffer *buffer;
++    int index;
++    int completion_fd;
++    uint64_t submitted_ns;
++};
++
++enum frame_result {
++    FRAME_READY = 1,
++    FRAME_RETRY = 0,
++    FRAME_RETIRE = -1,
++    FRAME_STOP = -2,
++};
++
++static enum frame_result submit_frame(struct consumer_state *s,
++                                      struct submitted_frame *frame,
++                                      bool speculative)
++{
++    ANativeWindowBuffer *buffer = NULL;
++    int fence = -1;
++    int result = api.dequeueBuffer(s->window, &buffer, &fence);
++    const uint64_t dequeued_ns = monotonic_now_ns();
++    if (result != 0 || !buffer) {
++        if (fence >= 0)
++            close(fence);
++        if (s->pipeline_frames && (result == -ETIMEDOUT || result == -EAGAIN))
++            return FRAME_RETRY;
++        if (speculative)
++            return s->running ? FRAME_RETIRE : FRAME_STOP;
++        if (s->active_hdr_enabled) {
++            reject_hdr_display(s, 2);
++            return FRAME_STOP;
++        }
++        usleep(16000);
++        return FRAME_RETRY;
++    }
++
++    int index = 0;
++    while (index < s->buf_count && s->buf_anb[index] != buffer)
++        index++;
++    if (index == s->buf_count || (uint32_t)buffer->format != s->pixel_format) {
++        LOGE("Android replaced an Anland output buffer; rebuilding the pool");
++        if (fence >= 0)
++            close(fence);
++        return FRAME_RETIRE;
++    }
++
++    if (fence >= 0) {
++        uint64_t start_ns = monotonic_now_ns();
++        int status = speculative ? sync_fence_status(fence)
++                                 : (wait_sync_fence(fence, &s->running) == 0 ? 1 : -1);
++        pacing_add(&s->pacing.acquire_fence_wait, monotonic_now_ns() - start_ns);
++        if (status < 0 && s->running) {
++            LOGE("Android buffer fence failed; retiring buffer pool: %s", strerror(errno));
++            close(fence);
++            return FRAME_RETIRE;
++        }
++        if (status <= 0 || !s->running) {
++            api.cancelBuffer(s->window, buffer, fence);
++            return s->running ? FRAME_RETRY : FRAME_STOP;
++        }
++        close(fence);
++    }
++    if (!s->running) {
++        api.cancelBuffer(s->window, buffer, -1);
++        return FRAME_STOP;
++    }
++    if (s->buffer_queued_at_ns[index] && dequeued_ns >= s->buffer_queued_at_ns[index])
++        pacing_add(&s->pacing.buffer_reuse, dequeued_ns - s->buffer_queued_at_ns[index]);
++    s->buffer_queued_at_ns[index] = 0;
++
++    int completion_fd = -1;
++    int submitted = select_dmabuf(s->ctx, index, &completion_fd);
++    if (submitted < 0)
++        return FRAME_RETIRE;
++    if (submitted == 0) {
++        api.cancelBuffer(s->window, buffer, -1);
++        if (!speculative)
++            usleep(16000);
++        return FRAME_RETRY;
++    }
++    *frame = (struct submitted_frame) {
++        .buffer = buffer,
++        .index = index,
++        .completion_fd = completion_fd,
++        .submitted_ns = monotonic_now_ns(),
++    };
++    return FRAME_READY;
++}
++
+ static void *render_thread_func(void *arg)
+ {
+     struct consumer_state *s = arg;
++    struct submitted_frame frame = {0};
+     bool recovering_pool = false;
+     unsigned pool_recovery_attempts = 0;
+     LOGI("render thread started");
+@@ -1317,136 +1429,85 @@ static void *render_thread_func(void *arg)
+             }
+         }
+ 
+-        ANativeWindowBuffer *anb = NULL;
+-        int acqfence = -1;
+-        TracyCZoneN(zDequeue, "dequeueBuffer", 1);
+-        int dq = api.dequeueBuffer(s->window, &anb, &acqfence);
+-        TracyCZoneEnd(zDequeue);
+-        const uint64_t dequeued_ns = monotonic_now_ns();
+-        if (dq != 0 || !anb) {
+-            if (acqfence >= 0)
+-                close(acqfence);
+-            if (s->active_hdr_enabled) {
+-                reject_hdr_display(s, 2);
++        if (!frame.buffer) {
++            enum frame_result submitted = submit_frame(s, &frame, false);
++            if (submitted == FRAME_STOP)
+                 break;
+-            }
+-            usleep(16000);
+-            continue;
+-        }
+-        if (s->active_hdr_enabled && (uint32_t)anb->format != s->pixel_format) {
+-            api.cancelBuffer(s->window, anb, acqfence);
+-            reject_hdr_display(s, 2);
+-            break;
+-        }
+-        /* Emulate ANativeWindow_lock: CPU-wait the acquire fence so the buffer is
+-         * already safe to write (SurfaceFlinger done reading the previous frame)
+-         * before we hand it to the producer. A sync_file fd signals POLLIN. */
+-        if (acqfence >= 0) {
+-            TracyCZoneN(zAcqFence, "acquire fence wait", 1);
+-            const uint64_t wait_start_ns = monotonic_now_ns();
+-            int rc = wait_sync_fence(acqfence, &s->running);
+-            int wait_error = errno;
+-            const uint64_t wait_end_ns = monotonic_now_ns();
+-            if (wait_end_ns >= wait_start_ns)
+-                pacing_add(&s->pacing.acquire_fence_wait, wait_end_ns - wait_start_ns);
+-            TracyCZoneEnd(zAcqFence);
+-            if (rc < 0) {
+-                if (!s->running) {
+-                    api.cancelBuffer(s->window, anb, acqfence);
+-                    break;
+-                }
+-                LOGE("Android buffer fence failed; retiring buffer pool: %s",
+-                     strerror(wait_error));
+-                close(acqfence);
+-                recovering_pool = true;
+-                if (retire_buffer_pool(s) != 0)
+-                    break;
++            if (submitted == FRAME_RETIRE)
++                goto retire;
++            if (submitted == FRAME_RETRY) {
++                usleep(1000);
+                 continue;
+             }
+-            close(acqfence);
+-        }
+-        if (!s->running) {
+-            api.cancelBuffer(s->window, anb, -1);
+-            break;
+-        }
+-
+-        int idx = -1;
+-        for (int i = 0; i < s->buf_count; i++) {
+-            if (s->buf_anb[i] == anb) {
+-                idx = i;
+-                break;
+-            }
+         }
+ 
+-        if (idx < 0) {
+-            if (s->active_hdr_enabled) {
+-                api.cancelBuffer(s->window, anb, -1);
+-                reject_hdr_display(s, 2);
+-                break;
++        const struct submitted_frame current = frame;
++        frame = (struct submitted_frame){0};
++        int fence = -1;
++        int ready = refresh_done(current.completion_fd, &s->running, &fence);
++        int frame_error = errno;
++        close(current.completion_fd);
++
++        if (ready == 0 && fence >= 0) {
++            int status = sync_fence_status(fence);
++            if (status == 0 && s->pipeline_frames && s->running) {
++                /* The reply consumes the selection. Keep the current slot
++                 * dequeued while the producer begins rendering into the next. */
++                enum frame_result next = submit_frame(s, &frame, true);
++                if (next < 0) {
++                    close(fence);
++                    goto retire;
++                }
+             }
+-            queue_surface_buffer(s, anb, -1, -1, 0);
+-            usleep(16000);
+-            continue;
+-        }
+-
+-        if (s->buffer_queued_at_ns[idx] && dequeued_ns >= s->buffer_queued_at_ns[idx])
+-            pacing_add(&s->pacing.buffer_reuse,
+-                       dequeued_ns - s->buffer_queued_at_ns[idx]);
+-        s->buffer_queued_at_ns[idx] = 0;
+-
+-        TracyCZoneN(zSelect, "select_dmabuf", 1);
+-        int completion_fd = -1;
+-        int sel = select_dmabuf(s->ctx, idx, &completion_fd);
+-        TracyCZoneEnd(zSelect);
+-        if (sel == 0) {
+-            api.cancelBuffer(s->window, anb, -1);
+-            usleep(16000);
+-            continue;
++            if (status == 0)
++                ready = wait_sync_fence(fence, &s->running);
++            else if (status < 0)
++                ready = -1;
++            frame_error = errno;
+         }
++        if (fence >= 0)
++            close(fence);
+ 
+-        TracyCZoneN(zRefresh, "refresh_done (producer render)", 1);
+-        const uint64_t wait_start_ns = monotonic_now_ns();
+-        int rfence = -1;
+-        int ready = sel < 0 ? -1 : refresh_done(completion_fd, &s->running, &rfence);
+-        if (ready == 0 && rfence >= 0)
+-            ready = wait_sync_fence(rfence, &s->running);
+-        const int frame_error = errno;
+-        if (completion_fd >= 0)
+-            close(completion_fd);
+-        if (rfence >= 0)
+-            close(rfence);
+         const uint64_t completion_ns = monotonic_now_ns();
+-        TracyCZoneEnd(zRefresh);
+-        if (completion_ns >= wait_start_ns) {
+-            s->pacing.producer_waits++;
+-            pacing_add(&s->pacing.producer_wait, completion_ns - wait_start_ns);
+-        }
++        s->pacing.producer_waits++;
++        pacing_add(&s->pacing.producer_wait, completion_ns - current.submitted_ns);
+         if (ready < 0) {
+-            /* KWin may still be writing this slot even during shutdown. */
+             if (s->running)
+                 LOGE("Anland producer frame failed; retiring buffer pool: %s",
+                      strerror(frame_error));
+-            recovering_pool = true;
+-            if (retire_buffer_pool(s) != 0)
+-                break;
+-            continue;
++            goto retire;
+         }
+-        if (!s->running) {
+-            api.cancelBuffer(s->window, anb, -1);
++        if (!s->running && !frame.buffer) {
++            api.cancelBuffer(s->window, current.buffer, -1);
+             break;
+         }
+-        int queue_rc = queue_surface_buffer(s, anb, -1, idx, completion_ns);
+-        if (queue_rc == 0) {
+-            recovering_pool = false;
+-            pool_recovery_attempts = 0;
+-        }
+-        if (queue_rc != 0 && s->active_hdr_enabled) {
+-            reject_hdr_display(s, 2);
+-            break;
++        if (!s->running)
++            goto retire;
++
++        int queue_rc = queue_surface_buffer(s, current.buffer, -1, current.index, completion_ns);
++        if (queue_rc != 0) {
++            LOGE("Android rejected a completed Anland frame: %d", queue_rc);
++            goto retire;
+         }
++        recovering_pool = false;
++        pool_recovery_attempts = 0;
+         TracyCFrameMark;
++        continue;
++
++retire:
++        if (frame.buffer) {
++            close(frame.completion_fd);
++            frame = (struct submitted_frame){0};
++        }
++        recovering_pool = true;
++        if (retire_buffer_pool(s) != 0)
++            break;
+     }
+ 
++    if (frame.buffer) {
++        close(frame.completion_fd);
++        retire_buffer_pool(s);
++    }
+     if (recovering_pool)
+         disconnect_display(s);
+     LOGI("render thread stopped");

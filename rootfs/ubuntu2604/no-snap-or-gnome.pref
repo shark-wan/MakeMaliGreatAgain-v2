@@ -1,0 +1,7 @@
+Package: snapd snap-confine ubuntu-core-launcher firefox chromium-browser plasma-discover-backend-snap gnome-software-plugin-snap fwupd-snap
+Pin: release o=Ubuntu
+Pin-Priority: -1
+
+Package: ubuntu-desktop ubuntu-desktop-minimal gnome-shell gnome-shell-common gnome-session gnome-session-bin gnome-session-common gnome-control-center gnome-control-center-data gnome-initial-setup gdm3 ubuntu-session vanilla-gnome-desktop gnome-software gnome-software-common gnome-software-plugin-flatpak xdg-desktop-portal-gnome
+Pin: version *
+Pin-Priority: -1

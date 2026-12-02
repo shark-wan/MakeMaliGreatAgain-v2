@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MMGA Maintenance
+Name[zh_CN]=MMGA 维护工具
+Comment=Inspect the Mali desktop runtime and Debian container
+Comment[zh_CN]=检查 Mali 桌面运行时和 Debian 容器
+Exec=konsole --hold -e mmga-maintenance status
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;

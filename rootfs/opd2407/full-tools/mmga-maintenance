@@ -1,0 +1,111 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+MMGA maintenance
+  status                          Show Mali, Vulkan, clvk and Linux media status
+  video /absolute/termux-va.sock   Query VA-API profiles through the MediaCodec bridge
+  source                          Show the Debian APT sources
+  source BASE SECURITY            Use two HTTPS Debian archive base URLs (as root)
+  source default                   Restore the Debian default sources (as root)
+  trim                             Discard free blocks on the ext4 loop-image root (as root)
+  wine                             Show Debian ARM64 Wine and fonts package status
+HELP
+}
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+require_root() {
+    (( EUID == 0 )) || fail 'Run this operation from the root shell in the Droidspaces container.'
+}
+
+show_packages() {
+    local package info
+    for package in "$@"; do
+        if info=$(dpkg-query -W -f='${db:Status-Status}\t${Version}' "$package" 2>/dev/null) &&
+                [[ $info == installed$'\t'* ]]; then
+            printf '%s\t%s\n' "$package" "${info#*$'\t'}"
+        else
+            printf '%s\t—\n' "$package"
+        fi
+    done
+}
+
+case ${1:-help} in
+    help|-h|--help)
+        [[ $# -le 1 ]] || fail 'Use mmga-maintenance --help.'
+        usage
+        ;;
+    status)
+        [[ $# == 1 ]] || fail 'Use mmga-maintenance status.'
+        show_packages mmga-mesa-wayland mmga-clvk mmga-vaapi
+        if [[ -c /dev/mali0 ]]; then
+            stat -c 'Mali device: %n (%a %U:%G)' /dev/mali0
+            export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/mmga-panvk.json
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+            timeout 15s vulkaninfo --summary || :
+            timeout 15s clinfo --list || :
+        else
+            printf '%s\n' 'Mali device unavailable.'
+        fi
+        if [[ -n ${TERMUX_VA_SOCKET:-} && -S $TERMUX_VA_SOCKET ]]; then
+            printf 'MediaCodec socket: %s\n' "$TERMUX_VA_SOCKET"
+        else
+            printf '%s\n' 'Use mmga-maintenance video with the host MediaCodec bridge socket.'
+        fi
+        ;;
+    video)
+        [[ $# == 2 ]] || fail 'Use mmga-maintenance video /absolute/termux-va.sock.'
+        timeout 20s mmga-vaapi "$2" vainfo --display drm --device /dev/mali0
+        ;;
+    source)
+        sources=/etc/apt/sources.list
+        if [[ $# == 1 ]]; then
+            cat -- "$sources"
+            exit
+        fi
+        require_root
+        if [[ $# == 2 && $2 == default ]]; then
+            base=https://deb.debian.org/debian
+            security=https://deb.debian.org/debian-security
+        elif [[ $# == 3 ]]; then
+            base=${2%/}
+            security=${3%/}
+        else
+            fail 'Use mmga-maintenance source BASE SECURITY or mmga-maintenance source default.'
+        fi
+        url='^https://[[:alnum:]][[:alnum:].-]*(:[0-9]{1,5})?(/[[:alnum:]_.~/-]*)?$'
+        [[ $base =~ $url && $security =~ $url ]] || fail 'Use HTTPS archive URLs without credentials or query strings.'
+        temp=$(mktemp /etc/apt/.mmga-sources.XXXXXXXX)
+        trap 'rm -f -- "$temp"' EXIT
+        key=/usr/share/keyrings/debian-archive-keyring.gpg
+        cat >"$temp" <<APT
+deb [signed-by=$key] $base trixie main
+deb [signed-by=$key] $base trixie-updates main
+deb [signed-by=$key] $security trixie-security main
+APT
+        chmod 0644 -- "$temp"
+        mv -T -- "$temp" "$sources"
+        ;;
+    trim)
+        [[ $# == 1 ]] || fail 'Use mmga-maintenance trim.'
+        require_root
+        [[ -f /run/droidspaces/container.config ]] || fail 'The Droidspaces container root is required.'
+        read -r type device < <(findmnt -n -o FSTYPE,MAJ:MIN --mountpoint /)
+        [[ $type == ext4 && $device =~ ^7:[0-9]+$ && -f /sys/dev/block/$device/loop/backing_file ]] ||
+            fail 'The container must have a loop-backed ext4 root.'
+        fstrim -v -- /
+        ;;
+    wine)
+        [[ $# == 1 ]] || fail 'Use mmga-maintenance wine.'
+        show_packages wine wine64 fonts-wine
+        printf '%s\n' 'Debian Wine runs ARM64 Windows binaries. Hangover/x86 support is a separate runtime.'
+        ;;
+    *)
+        fail 'Use mmga-maintenance --help.'
+        ;;
+esac

@@ -1,0 +1,4 @@
+suite	inrelease_date_utc	inrelease_bytes	packages_xz_bytes	source
+trixie	Sat, 21 Nov 2026 09:15:44 UTC	140420	9614816	https://deb.debian.org/debian/dists/trixie/InRelease
+trixie-updates	Sun, 29 Nov 2026 14:13:51 UTC	47340	1108	https://deb.debian.org/debian/dists/trixie-updates/InRelease
+trixie-security	Sun, 29 Nov 2026 15:12:43 UTC	43409	312284	https://deb.debian.org/debian-security/dists/trixie-security/InRelease

@@ -1,0 +1,135 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Anland 5.24: Select the pixel DMA-BUF from the Android gralloc handle
+
+On OPD2407 the first fd is gralloc_extra and cannot be imported by EGL.
+Validate the DMA-BUF file type and the minimum size for the single-plane
+32-bit output, once per new buffer slot. If SELinux denies fstatfs, check
+the kernel's DMA-BUF descriptor name via procfs before validating its size.
+Keep the consumer wire format and the per-frame fence path unchanged.
+Acquire the fd before queueing its buffer back to Android.
+
+Reference: ravindu644/Droidspaces-Mali, commit 4b8f978c38bd7c0c34a16d588aca362c2c1086d0
+Base: SuperTurtleDev/anland tag 5.24, commit 715e8e08c246d0f1808a39c3d2d27e53d9ea8a30
+
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h b/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
+index 9d28684..1abeb6b 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/anw_hidden.h
+@@ -48,7 +48,7 @@ typedef struct ANativeWindowBuffer {
+     int usage_deprecated;
+     uintptr_t layerCount;
+     void *reserved[1];
+-    const native_handle_t *handle;   /* handle->data[0] == dma-buf fd */
++    const native_handle_t *handle;   /* may contain pixel and metadata fds */
+     uint64_t usage;
+     void *reserved_proc[8 - (sizeof(uint64_t) / sizeof(void *))];
+ } ANativeWindowBuffer;
+diff --git a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+index 52dc39c..ce1d3d6 100644
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+@@ -8,9 +8,11 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <jni.h>
++#include <linux/magic.h>
+ #include <pthread.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+@@ -17,5 +19,6 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <sys/vfs.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -333,3 +336,20 @@
++static bool is_dma_buf(int fd)
++{
++    struct statfs fs;
++    if (fstatfs(fd, &fs) == 0)
++        return fs.f_type == DMA_BUF_MAGIC;
++    if (errno != EACCES && errno != EPERM)
++        return false;
++
++    /* Android policy can deny statfs on an otherwise usable DMA-BUF. */
++    static const char prefix[] = "/dmabuf:";
++    char path[32];
++    char name[sizeof(prefix) - 1];
++    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++    return readlink(path, name, sizeof(name)) == (ssize_t)sizeof(name) &&
++           memcmp(name, prefix, sizeof(name)) == 0;
++}
++
+ static int collect_dmabufs(struct consumer_state *s)
+ {
+     ANativeWindow *win = s->window;
+@@ -356,9 +376,9 @@ static int collect_dmabufs(struct consumer_state *s)
+             continue;
+         }
+ 
+-        int fd = anb->handle->data[0];   /* first fd backs the dma-buf */
+         int stride = anb->stride, width = anb->width, height = anb->height;
+-        if ((uint32_t)anb->format != s->pixel_format || stride <= 0) {
++        if ((uint32_t)anb->format != s->pixel_format || width <= 0 || height <= 0 ||
++            stride < width || (uint32_t)stride > UINT32_MAX / 4) {
+             LOGE("buffer format/stride mismatch: requested=%u actual=%d stride=%d",
+                  s->pixel_format, anb->format, stride);
+             api.cancelBuffer(win, anb, -1);
+@@ -374,22 +394,45 @@ static int collect_dmabufs(struct consumer_state *s)
+             }
+         }
+ 
++        int fd = -1;
++        int dup_fd = -1;
++        const uint32_t pitch = (uint32_t)stride * 4;
++        if (!dup_found) {
++            /* A MediaTek gralloc handle can start with a metadata fd. All
++             * legacy output formats use one plane with four bytes per pixel. */
++            const uint64_t minimum_size = (uint64_t)pitch * height;
++            for (int i = 0; i < anb->handle->numFds; i++) {
++                const int candidate = anb->handle->data[i];
++                if (!is_dma_buf(candidate))
++                    continue;
++                const off_t size = lseek(candidate, 0, SEEK_END);
++                if (size < 0 || lseek(candidate, 0, SEEK_SET) < 0 ||
++                    (uint64_t)size < minimum_size)
++                    continue;
++                fd = candidate;
++                break;
++            }
++            if (fd < 0) {
++                LOGE("no pixel DMA-BUF in gralloc handle (%d fds)", anb->handle->numFds);
++                api.cancelBuffer(win, anb, -1);
++                break;
++            }
++            dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++        }
++
+         /* post it back so the next dequeue rotates to another slot */
+         if (api.queueBuffer(win, anb, -1) != 0) {
++            if (dup_fd >= 0)
++                close(dup_fd);
+             LOGE("failed to queue buffer during collection");
+             break;
+         }
+-
+-        if (dup_found)
+-            continue;
+-
+-        int dup_fd = dup(fd);
+         if (dup_fd < 0)
+             continue;
+ 
+         s->buf_anb[found] = anb;
+         s->dmabuf_fds[found] = dup_fd;
+-        s->dmabuf_infos[found].stride = stride * 4;
++        s->dmabuf_infos[found].stride = pitch;
+         s->dmabuf_infos[found].width  = width;
+         s->dmabuf_infos[found].height = height;
+         s->dmabuf_infos[found].format = (uint32_t)anb->format;

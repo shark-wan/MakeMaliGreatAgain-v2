@@ -1,0 +1,310 @@
+diff --git a/src/gallium/frontends/va/surface.c b/src/gallium/frontends/va/surface.c
+--- a/src/gallium/frontends/va/surface.c
++++ b/src/gallium/frontends/va/surface.c
+@@ -36,12 +36,14 @@
+ #include "util/u_video.h"
+ #include "util/set.h"
+ #include "util/os_file.h"
++#include "util/os_time.h"
+
+ #include "vl/vl_proc.h"
+ #include "vl/vl_video_buffer.h"
+ #include "vl/vl_winsys.h"
+
+ #include "va_private.h"
++#include "tva_bridge.h"
+
+ #include <inttypes.h>
+ #include <stdio.h>
+@@ -224,9 +226,10 @@
+    return VA_STATUS_SUCCESS;
+ }
+
+-VAStatus
+-vlVaSyncSurfaceObjectLocked(vlVaDriver *drv, vlVaSurface *surf,
+-                            uint64_t timeout_ns)
++static VAStatus
++vlVaSyncSurfaceObjectLockedTimed(vlVaDriver *drv, vlVaSurface *surf,
++                                 uint64_t timeout_ns,
++                                 struct tva_decoder_timing *timing)
+ {
+    struct pipe_video_codec *codec;
+    struct pipe_fence_handle *fence;
+@@ -239,8 +242,8 @@
+     * the imported resource. */
+    if (surf->sync_surface && surf->sync_surface != surf &&
+        surf->prime_fence && surf->sync_surface->fence == surf->prime_fence) {
+-      VAStatus sync_status = vlVaSyncSurfaceObjectLocked(
+-         drv, surf->sync_surface, timeout_ns);
++      VAStatus sync_status = vlVaSyncSurfaceObjectLockedTimed(
++         drv, surf->sync_surface, timeout_ns, timing);
+       if (sync_status != VA_STATUS_SUCCESS)
+          return sync_status;
+    }
+@@ -286,15 +289,24 @@
+    struct pipe_video_codec *tmp_codec = NULL;
+    pipe_video_codec_reference(&tmp_codec, codec);
+    mtx_unlock(&drv->mutex);
+-   int ret = tmp_codec->fence_wait(tmp_codec, fence, timeout_ns);
++   int ret = timing ? tva_bridge_timed_fence_wait(tmp_codec, fence, timeout_ns, timing)
++                    : tmp_codec->fence_wait(tmp_codec, fence, timeout_ns);
+    TVA_EXPORT_LOG("sync decoder fence=%p result=%d\n", (void *)fence, ret);
+    mtx_lock(&drv->mutex);
+    pipe_video_codec_reference(&tmp_codec, NULL);
+    return ret ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_TIMEDOUT;
+ }
+
++VAStatus
++vlVaSyncSurfaceObjectLocked(vlVaDriver *drv, vlVaSurface *surf,
++                            uint64_t timeout_ns)
++{
++   return vlVaSyncSurfaceObjectLockedTimed(drv, surf, timeout_ns, NULL);
++}
++
+ static VAStatus
+-_vlVaSyncSurface(VADriverContextP ctx, VASurfaceID render_target, uint64_t timeout_ns)
++_vlVaSyncSurface(VADriverContextP ctx, VASurfaceID render_target, uint64_t timeout_ns,
++                 struct tva_decoder_timing *timing)
+ {
+    vlVaDriver *drv;
+    vlVaSurface *surf;
+@@ -322,7 +334,7 @@
+       return VA_STATUS_SUCCESS;
+    }
+
+-   VAStatus ret = vlVaSyncSurfaceObjectLocked(drv, surf, timeout_ns);
++   VAStatus ret = vlVaSyncSurfaceObjectLockedTimed(drv, surf, timeout_ns, timing);
+    mtx_unlock(&drv->mutex);
+    return ret;
+ }
+@@ -330,21 +342,21 @@
+ VAStatus
+ vlVaSyncSurface(VADriverContextP ctx, VASurfaceID render_target)
+ {
+-   return _vlVaSyncSurface(ctx, render_target, VA_TIMEOUT_INFINITE);
++   return _vlVaSyncSurface(ctx, render_target, VA_TIMEOUT_INFINITE, NULL);
+ }
+
+ #if VA_CHECK_VERSION(1, 15, 0)
+ VAStatus
+ vlVaSyncSurface2(VADriverContextP ctx, VASurfaceID surface, uint64_t timeout_ns)
+ {
+-   return _vlVaSyncSurface(ctx, surface, timeout_ns);
++   return _vlVaSyncSurface(ctx, surface, timeout_ns, NULL);
+ }
+ #endif
+
+ VAStatus
+ vlVaQuerySurfaceStatus(VADriverContextP ctx, VASurfaceID render_target, VASurfaceStatus *status)
+ {
+-   VAStatus ret = _vlVaSyncSurface(ctx, render_target, 0);
++   VAStatus ret = _vlVaSyncSurface(ctx, render_target, 0, NULL);
+
+    if (ret == VA_STATUS_SUCCESS)
+       *status = VASurfaceReady;
+@@ -1494,14 +1506,21 @@
+
+    drv    = VL_VA_DRIVER(ctx);
+    screen = VL_VA_PSCREEN(ctx);
++   struct tva_decoder_timing decoder = {0};
++   const bool trace = tva_decoder_timing_enabled();
++   const int64_t export_start_ns = trace ? os_time_get_nano() : 0;
++   int64_t sync_done_ns = 0;
+
+    /* VA clients such as FFmpeg export surfaces before importing them into
+     * another API.  Make the bridge's staged frame copy visible before a
+     * read-capable DMA-BUF export; WRITE_ONLY exports are destinations. */
+    if (!(flags & VA_EXPORT_SURFACE_WRITE_ONLY) && !vl_va_export_no_wait()) {
+-      ret = _vlVaSyncSurface(ctx, surface_id, VA_TIMEOUT_INFINITE);
++      ret = _vlVaSyncSurface(ctx, surface_id, VA_TIMEOUT_INFINITE,
++                             trace ? &decoder : NULL);
+       if (ret != VA_STATUS_SUCCESS)
+          return ret;
++      if (trace)
++         sync_done_ns = os_time_get_nano();
+    }
+
+    mtx_lock(&drv->mutex);
+@@ -1659,6 +1678,18 @@
+    drv->has_external_handles = true;
+    mtx_unlock(&drv->mutex);
+
++   if (decoder.unit) {
++      const int64_t export_done_ns = os_time_get_nano();
++      fprintf(stderr, "mmga-decode-export unit=%" PRIu32 " surface=%#" PRIx32
++              " export_start_ns=%" PRId64 " received_ns=%" PRId64
++              " ready_ns=%" PRId64 " copy_start_ns=%" PRId64
++              " copy_done_ns=%" PRId64 " sync_done_ns=%" PRId64
++              " export_done_ns=%" PRId64 "\n",
++              decoder.unit, (uint32_t)surface_id, export_start_ns,
++              decoder.received_ns, decoder.ready_ns, decoder.copy_start_ns,
++              decoder.copy_done_ns, sync_done_ns, export_done_ns);
++   }
++
+    return VA_STATUS_SUCCESS;
+
+ fail:
+diff --git a/src/gallium/frontends/va/tva_bridge.c b/src/gallium/frontends/va/tva_bridge.c
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -137,6 +137,13 @@
+     return e && e[0] == '1';
+ }
+
++bool
++tva_decoder_timing_enabled(void)
++{
++    const char *value = getenv("TERMUX_VA_DECODER_TIMING");
++    return value && strcmp(value, "1") == 0;
++}
++
+ static int tva_dbg_seq;
+ #define TVA_TRACE(fmt, ...) \
+     do { if (tva_dbg()) \
+@@ -436,6 +443,8 @@
+     struct pipe_resource *resources[2]; /* owned until the entry is reaped */
+     uint8_t *staging;
+     size_t staging_size;
++    int64_t received_ns;
++    int64_t ready_ns;
+     uint32_t frame_width;
+     uint32_t frame_height;
+     int stride;
+@@ -508,6 +517,7 @@
+     struct pipe_video_codec base;
+
+     bool encoder;
++    bool decoder_timing;
+     uint32_t encode_bitrate;
+     uint32_t encode_fps_num;
+     uint32_t encode_fps_den;
+@@ -1947,6 +1957,7 @@
+             break;
+         }
+
++        int64_t received_ns = c->decoder_timing ? os_time_get_nano() : 0;
+         TVA_TRACE("reader frame unit=%u size=%zu slot=%d", f.unit_seq,
+                   f.size, f.shm_slot);
+         if (getenv("DMD_VA_PROBE") && f.data && f.size >= 1920u * 1088u) {
+@@ -1965,6 +1976,7 @@
+             tva_session_release_frame(c->sess, &f);
+             continue;
+         }
++        p->received_ns = received_ns;
+         p->frame_width = f.width;
+         p->frame_height = f.height;
+         p->stride = f.stride;
+@@ -1981,6 +1993,8 @@
+          * map falls back to the staged application-thread copy below. */
+         if (tva_reader_copy_enabled() && tva_cpu_copy_enabled() &&
+             tva_copy_frame_direct(c, p, f.data, f.size)) {
++            if (c->decoder_timing)
++                p->ready_ns = os_time_get_nano();
+             p->copied = true;
+             p->ready = true;
+             /* Direct copies happen on the reader thread before Chromium
+@@ -2006,6 +2020,8 @@
+         }
+         memcpy(p->staging, f.data, f.size);
+         p->staging_size = f.size;
++        if (c->decoder_timing)
++            p->ready_ns = os_time_get_nano();
+         p->ready = true;
+         c->frames_done++;
+         u_cnd_monotonic_broadcast(&c->pend_cond);
+@@ -4500,9 +4516,9 @@
+  * nanoseconds, as passed by the VA frontend's _vlVaSyncSurface.
+  */
+ static int
+-tva_codec_fence_wait(struct pipe_video_codec *codec,
+-                     struct pipe_fence_handle *fence_handle,
+-                     uint64_t timeout)
++tva_codec_fence_wait_impl(struct pipe_video_codec *codec,
++                          struct pipe_fence_handle *fence_handle,
++                          uint64_t timeout, struct tva_decoder_timing *timing)
+ {
+     struct tva_codec *c = tva_codec(codec);
+     struct tva_fence *fence = (struct tva_fence *)fence_handle;
+@@ -4684,8 +4700,17 @@
+     TVA_TRACE("fence unit=%u ready=%d failed=%d copied=%d staging=%p",
+               p->unit_seq, p->ready, p->failed, p->copied, (void *)p->staging);
+
++    if (timing && p->received_ns && p->ready_ns) {
++        timing->unit = p->unit_seq;
++        timing->received_ns = p->received_ns;
++        timing->ready_ns = p->ready_ns;
++    }
+     if (p->ready && !p->failed && !p->copied && p->staging) {
++        if (timing)
++            timing->copy_start_ns = os_time_get_nano();
+         p->copied = tva_copy_frame(c, p);
++        if (timing)
++            timing->copy_done_ns = os_time_get_nano();
+         TVA_TRACE("fence copy unit=%u result=%d", p->unit_seq, p->copied);
+         if (!p->copied)
+             p->failed = true;
+@@ -4699,6 +4724,24 @@
+     return ret;
+ }
+
++static int
++tva_codec_fence_wait(struct pipe_video_codec *codec,
++                     struct pipe_fence_handle *fence, uint64_t timeout)
++{
++    return tva_codec_fence_wait_impl(codec, fence, timeout, NULL);
++}
++
++int
++tva_bridge_timed_fence_wait(struct pipe_video_codec *codec,
++                            struct pipe_fence_handle *fence, uint64_t timeout,
++                            struct tva_decoder_timing *timing)
++{
++    if (codec->fence_wait == tva_codec_fence_wait)
++        return tva_codec_fence_wait_impl(codec, fence, timeout, timing);
++
++    return codec->fence_wait(codec, fence, timeout);
++}
++
+ static void
+ tva_codec_destroy_fence(struct pipe_video_codec *codec,
+                         struct pipe_fence_handle *fence_handle)
+@@ -4995,6 +5038,7 @@
+         }
+     }
+
++    c->decoder_timing = !encoder && tva_decoder_timing_enabled();
+     c->pipe = context;
+     c->next_unit = 0;
+     c->pipeline_depth = pipeline_depth;
+diff --git a/src/gallium/frontends/va/tva_bridge.h b/src/gallium/frontends/va/tva_bridge.h
+--- a/src/gallium/frontends/va/tva_bridge.h
++++ b/src/gallium/frontends/va/tva_bridge.h
+@@ -24,6 +24,7 @@
+ struct pipe_context;
+ struct pipe_screen;
+ struct pipe_video_codec;
++struct pipe_fence_handle;
+
+ #ifdef __cplusplus
+ extern "C" {
+@@ -40,6 +42,20 @@
+  */
+ bool tva_bridge_active(void);
+
++struct tva_decoder_timing {
++   uint32_t unit;
++   int64_t received_ns;
++   int64_t ready_ns;
++   int64_t copy_start_ns;
++   int64_t copy_done_ns;
++};
++
++bool tva_decoder_timing_enabled(void);
++
++int tva_bridge_timed_fence_wait(struct pipe_video_codec *codec,
++                               struct pipe_fence_handle *fence, uint64_t timeout,
++                               struct tva_decoder_timing *timing);
++
+ /* Complete AVC/HEVC decoder output before VA context teardown releases its
+  * codec reference. Called on the application thread with drv->mutex held. */
+ void tva_bridge_finish_decode(struct pipe_video_codec *codec);

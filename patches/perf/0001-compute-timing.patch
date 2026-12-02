@@ -1,0 +1,179 @@
+--- a/tests/compute/compute.c
++++ b/tests/compute/compute.c
+@@ -6,10 +6,23 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdint.h>
++#include <time.h>
+ #include <vulkan/vulkan.h>
+
+ typedef PFN_vkVoidFunction (*icd_gipa_fn)(VkInstance, const char *);
+
++/* Timing additions: fixed input, GPU timestamps, submit/wait wall clock. */
++#define ITERS 10
++#define SEED 0x12345678u
++
++static int64_t now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
+ #define CK(expr, what)                                                      \
+    do {                                                                     \
+       VkResult _r = (expr);                                                  \
+@@ -101,6 +114,11 @@
+    GIPA(CmdBindDescriptorSets, vkCmdBindDescriptorSets)
+    GIPA(CmdDispatch, vkCmdDispatch)
+    GIPA(EndCommandBuffer, vkEndCommandBuffer)
++   GIPA(CreateQueryPool, vkCreateQueryPool)
++   GIPA(DestroyQueryPool, vkDestroyQueryPool)
++   GIPA(CmdResetQueryPool, vkCmdResetQueryPool)
++   GIPA(CmdWriteTimestamp, vkCmdWriteTimestamp)
++   GIPA(GetQueryPoolResults, vkGetQueryPoolResults)
+    GIPA(CreateFence, vkCreateFence)
+    GIPA(QueueSubmit, vkQueueSubmit)
+    GIPA(WaitForFences, vkWaitForFences)
+@@ -118,7 +136,8 @@
+    GIPA(DestroyDevice, vkDestroyDevice)
+    GIPA(DestroyInstance, vkDestroyInstance)
+
+-   /* pick Mali */
++   /* pick Mali; keep its properties for timestampPeriod */
++   VkPhysicalDeviceProperties props = {0};
+    uint32_t n = 0;
+    CK(vkEnumeratePhysicalDevices(inst, &n, NULL), "count");
+    fprintf(stderr, "T-after-count n=%u\n", n);
+@@ -131,8 +150,10 @@
+       VkPhysicalDeviceProperties p;
+       vkGetPhysicalDeviceProperties(devs[i], &p);
+       fprintf(stderr, "T-gpp %u: %s\n", i, p.deviceName);
+-      if (strstr(p.deviceName, "Mali"))
++      if (strstr(p.deviceName, "Mali")) {
+          phys = devs[i];
++         props = p;
++      }
+    }
+    free(devs);
+    if (phys == VK_NULL_HANDLE) {
+@@ -178,8 +199,8 @@
+    VkQueue queue;
+    vkGetDeviceQueue(dev, qi, 0, &queue);
+
+-   /* storage buffer; argv[2]=="big" uses 16KB like the AHB test */
+-   VkDeviceSize bufsize = (argc > 2 && !strcmp(argv[2], "big")) ? 16384 : 4;
++   /* Fixed 16 KiB so every build runs the same workload. */
++   VkDeviceSize bufsize = 16384;
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                              .size = bufsize,
+                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+@@ -249,7 +270,8 @@
+       .descriptorSetCount = 1,
+       .pSetLayouts = &dsl};
+    CK(vkAllocateDescriptorSets(dev, &dsai, &set), "AllocSets");
+-   VkDescriptorBufferInfo dbi = {.buffer = buf, .offset = 0, .range = 4};
++   VkDescriptorBufferInfo dbi = {.buffer = buf, .offset = 0,
++                                .range = bufsize};
+    VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                .dstSet = set,
+                                .dstBinding = 0,
+@@ -300,13 +322,28 @@
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    CK(vkCreateFence(dev, &fci, NULL, &fence), "Fence");
++   VkQueryPoolCreateInfo qpci = {
++      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++      .queryType = VK_QUERY_TYPE_TIMESTAMP,
++      .queryCount = ITERS * 2};
++   VkQueryPool qpool;
++   CK(vkCreateQueryPool(dev, &qpci, NULL, &qpool), "QueryPool");
+
++   uint64_t submit_ns[ITERS] = {0};
++   uint64_t wall_ns[ITERS] = {0};
+    int pass = 0;
+-   for (int iter = 0; iter < 10; iter++) {
++   for (int iter = 0; iter < ITERS; iter++) {
+       void *p;
+-      CK(vkMapMemory(dev, mem, 0, 4, 0, &p), "Map");
+-      fprintf(stderr, "T-mapped p=%p\n", p);
+-      *(volatile uint32_t *)p = 0u;
++      CK(vkMapMemory(dev, mem, 0, bufsize, 0, &p), "Map");
++      /* Input check: word 0 starts as the seed before every submit. */
++      volatile uint32_t *seed_word = p;
++      *seed_word = SEED;
++      vkUnmapMemory(dev, mem);
++      CK(vkMapMemory(dev, mem, 0, 4, 0, &p), "MapInputCheck");
++      if (*seed_word != SEED) {
++         printf("FAIL input seed mismatch\n");
++         return 1;
++      }
+       vkUnmapMemory(dev, mem);
+
+       VkCommandBufferBeginInfo bbi = {
+@@ -314,19 +351,30 @@
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+       CK(vkResetCommandBuffer(cmd, 0), "ResetCmd");
+       CK(vkBeginCommandBuffer(cmd, &bbi), "Begin");
++      if (iter == 0)
++         vkCmdResetQueryPool(cmd, qpool, 0, ITERS * 2);
++      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool,
++                          iter * 2);
+       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+       if (use_buf)
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                                  0, 1, &set, 0, NULL);
+       vkCmdDispatch(cmd, 1, 1, 1);
++      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool,
++                          iter * 2 + 1);
+       CK(vkEndCommandBuffer(cmd), "End");
+       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                          .commandBufferCount = 1,
+                          .pCommandBuffers = &cmd};
++      int64_t t0 = now_ns();
+       CK(vkQueueSubmit(queue, 1, &si, fence), "Submit");
++      int64_t t1 = now_ns();
+       CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 30 * 1000 * 1000 * 1000ULL),
+          "WaitFences");
++      int64_t t2 = now_ns();
+       CK(vkResetFences(dev, 1, &fence), "ResetFences");
++      submit_ns[iter] = (uint64_t)(t1 - t0);
++      wall_ns[iter] = (uint64_t)(t2 - t0);
+
+       CK(vkMapMemory(dev, mem, 0, 4, 0, &p), "Map2");
+       uint32_t v = *(volatile uint32_t *)p;
+@@ -339,8 +387,23 @@
+          printf("E-iter %d: got 0x%08x (want 0x12345678)\n", iter, v);
+       }
+    }
+-   printf("E-compute %d/10\n", pass);
++   printf("E-compute %d/%d\n", pass, ITERS);
++   uint64_t ticks[ITERS * 2];
++   CK(vkGetQueryPoolResults(dev, qpool, 0, ITERS * 2, sizeof(ticks), ticks,
++                            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT),
++      "GetQueryPoolResults");
++   double period = props.limits.timestampPeriod > 0.0f
++                       ? props.limits.timestampPeriod : 1.0;
++   for (int iter = 0; iter < ITERS; iter++) {
++      uint64_t gpu = (uint64_t)((double)(ticks[iter * 2 + 1] -
++                                         ticks[iter * 2]) * period + 0.5);
++      printf("PERF-FRAME %d gpu_ns=%llu submit_ns=%llu wall_ns=%llu\n", iter,
++             (unsigned long long)gpu,
++             (unsigned long long)submit_ns[iter],
++             (unsigned long long)wall_ns[iter]);
++   }
+
++   vkDestroyQueryPool(dev, qpool, NULL);
+    vkDestroyFence(dev, fence, NULL);
+    vkFreeCommandBuffers(dev, cpool, 1, &cmd);
+    vkDestroyCommandPool(dev, cpool, NULL);
+@@ -356,7 +419,7 @@
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(inst, NULL);
+
+-   if (pass == 10) {
++   if (pass == ITERS) {
+       printf("D+E-PASS\n");
+       return 0;
+    }

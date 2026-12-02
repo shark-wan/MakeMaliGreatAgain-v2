@@ -1,0 +1,56 @@
+diff --git a/daemon/termux-va.c b/daemon/termux-va.c
+--- a/daemon/termux-va.c
++++ b/daemon/termux-va.c
+@@ -378,6 +378,7 @@
+ /* Filled once before accepting clients. */
+ static uint32_t encoder_known;
+ static uint32_t encoder_hardware;
++static bool codec_store_used;
+ 
+ static media_status_t (*find_encoder)(const AMediaFormat *, const AMediaCodecInfo **);
+ static AMediaCodecType (*get_encoder_type)(const AMediaCodecInfo *);
+@@ -421,6 +422,7 @@
+ 
+     const AMediaCodecSupportedMediaType *types = NULL;
+     size_t type_count = 0;
++    codec_store_used = true;
+     if (get_types(&types, &type_count) != AMEDIA_OK || !types || !type_count)
+         return;
+ 
+@@ -2654,6 +2656,17 @@
+         TVA_SOCKET_DIR_NAME);
+ }
+ 
++static int finish_daemon(int status)
++{
++    /* OPD2407 libmediandk can abort while destroying CodecStore metadata.
++     * The caller has already closed the listener and removed its socket. */
++    if (codec_store_used) {
++        fflush(stderr);
++        _exit(status);
++    }
++    return status;
++}
++
+ int main(int argc, char **argv)
+ {
+     const char *sock_arg = NULL;   /* non-NULL when --sock was given */
+@@ -2898,7 +2911,9 @@
+     if (listen(srv, MAX_CLIENTS) < 0) {
+         int listen_errno = errno;
+         dlog(0, "listen failed: %s", strerror(listen_errno));
+-        close(srv); unlink(sock_path); return 1;
++        close(srv);
++        unlink(sock_path);
++        return finish_daemon(1);
+     }
+     /* Startup-success marker for external scripts; keep the format stable. */
+     dlog(1, "listening on %s", sock_path);
+@@ -3047,5 +3062,5 @@
+     }
+ 
+     dlog(1, "termux-va exiting");
+-    return 0;
+-}
++    return finish_daemon(0);
++}

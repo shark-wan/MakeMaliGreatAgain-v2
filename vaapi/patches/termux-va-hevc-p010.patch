@@ -1,0 +1,380 @@
+diff --git a/common/tva_protocol.h b/common/tva_protocol.h
+index 36e809a..71f6e93 100644
+--- a/common/tva_protocol.h
++++ b/common/tva_protocol.h
+@@ -90,6 +90,13 @@ extern "C" {
+ #define TVA_ENCODER_CAPS_QUERY UINT32_MAX
+ #define TVA_ENCODER_CAPS_MAGIC 0x54564145u /* TVAE */
+
++/* Experimental decoder-capability query on the v3 base handshake with
++ * zero dimensions/xfer. Reply is [magic][capabilities][reserved=0].
++ * Before device qualification, the daemon returns zero unless opted in. */
++#define TVA_DECODER_CAPS_QUERY (UINT32_MAX - 1)
++#define TVA_DECODER_CAPS_MAGIC 0x54564144u /* TVAD */
++#define TVA_DECODER_CAP_HEVC_MAIN10_P010 UINT32_C(1)
++
+ /*
+  * Codec identifiers.  This is part of the wire protocol (handshake word 3).
+  * Values may only be APPENDED, never reordered or reused.
+@@ -112,6 +119,8 @@ typedef enum {
+     CODEC_H264_BASELINE_ENC = 8,
+     CODEC_H264_MAIN_ENC     = 9,
+     CODEC_H264_HIGH_ENC     = 10,
++    /* Explicit HEVC Main 10 with linear P010 output, v3 only. */
++    CODEC_HEVC_MAIN10 = 11,
+     CODEC_MAX
+ } CodecId;
+
+@@ -126,7 +135,7 @@ static inline int codec_base_id(int codec)
+ {
+     return (codec == CODEC_H264_ENC || codec == CODEC_H264_BASELINE_ENC ||
+             codec == CODEC_H264_MAIN_ENC || codec == CODEC_H264_HIGH_ENC) ? CODEC_H264 :
+-           codec == CODEC_HEVC_ENC ? CODEC_HEVC :
++           (codec == CODEC_HEVC_ENC || codec == CODEC_HEVC_MAIN10) ? CODEC_HEVC :
+            codec == CODEC_VP9_ENC ? CODEC_VP9 : codec;
+ }
+
+@@ -176,6 +185,47 @@ typedef enum {
+ #define SHMFRAME_SENTINEL  0xFFFFFFFEu   /* followed by [slot][len][pts] in one
+                                            * 24-byte SHM control message */
+
++/* HEVC Main 10 carries the P010 format descriptor before its first frame
++ * and on layout changes. The [0][caps][sentinel] header is followed by 7
++ * big-endian words in this order. Geometry describes the visible frame;
++ * pitch and plane offsets are in bytes from the start of the payload.
++ * Frame and SHM slot notifications retain the v3 framing. */
++#define P010_FMTDESC_SENTINEL 0xFFFFFFFDu
++#define P010_FMTDESC_WORDS 7
++#define TVA_FORMAT_P010 0x30313050u /* DRM FourCC P010 */
++#define TVA_MAX_P010_WIDTH 4096u
++#define TVA_MAX_P010_HEIGHT 2176u
++#define TVA_MAX_P010_BYTES (128u * 1024u * 1024u)
++
++struct tva_p010_format {
++    uint32_t fourcc;
++    uint32_t width;
++    uint32_t height;
++    uint32_t y_pitch;
++    uint32_t uv_pitch;
++    uint32_t y_offset;
++    uint32_t uv_offset;
++};
++
++/* End of the last visible chroma row, or zero for invalid geometry.
++ * The current sender publishes tightly packed planes to avoid disclosing
++ * storage padding. Accept validated pitch/offsets from future senders. */
++static inline uint32_t tva_p010_frame_size(const struct tva_p010_format *f)
++{
++    uint32_t w = f->width, h = f->height;
++    if (f->fourcc != TVA_FORMAT_P010 || !w || !h ||
++        w > TVA_MAX_P010_WIDTH || h > TVA_MAX_P010_HEIGHT || ((w | h) & 1) ||
++        f->y_pitch < w * 2 || f->uv_pitch < w * 2 ||
++        ((f->y_pitch | f->y_offset) & 1) || ((f->uv_pitch | f->uv_offset) & 3))
++        return 0;
++
++    uint64_t y_end = f->y_offset + (uint64_t)(h - 1) * f->y_pitch + w * 2;
++    uint64_t uv_end = f->uv_offset + (uint64_t)(h / 2 - 1) * f->uv_pitch + w * 2;
++    if (y_end > f->uv_offset || uv_end > TVA_MAX_P010_BYTES)
++        return 0;
++    return (uint32_t)uv_end;
++}
++
+ /* Capability flag in format-block header word 2: every frame header carries
+  * a 4th field = input unit index (round-tripped through MediaCodec PTS). */
+ #define CAP_FRAME_PTS 0x00000001u
+diff --git a/daemon/termux-va.c b/daemon/termux-va.c
+index edd2d49..54ee202 100644
+--- a/daemon/termux-va.c
++++ b/daemon/termux-va.c
+@@ -144,6 +144,7 @@
+ #define COLOR_FORMAT_YUV420_PACKED_PLANAR      0x14
+ #define COLOR_FORMAT_YUV420_SEMIPLANAR         0x15
+ #define COLOR_FORMAT_YUV420_PACKED_SEMIPLANAR  0x27
++#define COLOR_FORMAT_YUVP010                   0x36
+ #define COLOR_FORMAT_YUV420_FLEXIBLE           0x7f420888
+ #define COLOR_QCOM_YUV420_SEMIPLANAR           0x7fa30c00
+ #define COLOR_QCOM_YUV420_SEMIPLANAR_32M       0x7fa30c04
+@@ -480,7 +481,7 @@ static int is_param_set(int codec_id, const uint8_t *b, size_t len)
+         int t = nalu_type(b, len);
+         return (t == 7 || t == 8);
+     }
+-    if (codec_id == CODEC_HEVC) {
++    if (codec_base_id(codec_id) == CODEC_HEVC) {
+         size_t off = 0;
+         if (len >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) off = 4;
+         else if (len >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1) off = 3;
+@@ -592,6 +593,7 @@ typedef struct {
+     int              fmt_changes;      /* format change count (including first) */
+     int              color_format;     /* MediaCodec "color-format", -1 if absent */
+     int              output_layout;    /* enum OutputLayout; -1 until known */
++    struct tva_p010_format p010;       /* Last published packed layout */
+     uint8_t         *convert_buf;      /* reusable I420 -> NV12 conversion buffer */
+     size_t           convert_cap;
+
+@@ -750,6 +752,8 @@ static int  shm_send_fd(Session *s, int fd);
+ static int  shm_handoff(Session *s);
+ static void shm_teardown(Session *s);
+
++static const char *hevc_p010_decoder;
++
+ /*
+  * Handshake.  Reads the first 4 bytes:
+  *   equal to the magic -> read the remaining base fields (plus the
+@@ -789,6 +793,12 @@ static int do_handshake(Session *s)
+     uint32_t w     = ntohl(rest[2]);
+     uint32_t h     = ntohl(rest[3]);
+     uint32_t xfer  = ntohl(rest[4]);   /* requested transport, may be downgraded */
++    if (ver == 3 && cid == TVA_DECODER_CAPS_QUERY && !w && !h && !xfer) {
++        uint32_t caps = hevc_p010_decoder ? TVA_DECODER_CAP_HEVC_MAIN10_P010 : 0;
++        uint32_t reply[3] = { htonl(TVA_DECODER_CAPS_MAGIC), htonl(caps), 0 };
++        send_all(s->fd, reply, sizeof(reply));
++        return -1;
++    }
+     if (ver == 3 && cid == TVA_ENCODER_CAPS_QUERY && !w && !h && !xfer) {
+         uint32_t reply[3] = {
+             htonl(TVA_ENCODER_CAPS_MAGIC),
+@@ -849,6 +859,12 @@ static int do_handshake(Session *s)
+     } else if (!mime) {
+         dlog(1, "[%d] unknown codec id: %u", s->id, cid);
+         status = 2;
++    } else if (cid == CODEC_HEVC_MAIN10 &&
++               (ver != 3 || !hevc_p010_decoder)) {
++        status = 2;
++    } else if (cid == CODEC_HEVC_MAIN10 &&
++               (((w | h) & 1) || w > TVA_MAX_P010_WIDTH || h > TVA_MAX_P010_HEIGHT)) {
++        status = 3;
+     } else if ((encoder_known & (UINT32_C(1) << cid)) &&
+                !(encoder_hardware & (UINT32_C(1) << cid))) {
+         dlog(1, "[%d] no matching hardware encoder: %s (codec id %u)",
+@@ -1219,6 +1235,8 @@ done:
+ static int shm_prepare(Session *s, int w, int h, bool on_control)
+ {
+     s->shm_slot  = shm_slot_bytes(w, h);
++    if (s->codec_id == CODEC_HEVC_MAIN10)
++        s->shm_slot *= 2;
+     s->shm_total = SHM_CTRL_BYTES + s->shm_slot * SHM_SLOTS;
+
+     s->shm_fd = (int)syscall(SYS_memfd_create, "dmd-frames", MFD_CLOEXEC);
+@@ -1410,7 +1428,8 @@ static int shm_claim_slot(Session *s)
+
+ /* Publish one frame through a claimed shared-memory slot.  The control
+  * message is six words: [w][h][sentinel][slot][length][unit index]. */
+-static int shm_publish_slot(Session *s, int slot, size_t len, uint32_t pts)
++static int shm_publish_slot(Session *s, int slot, size_t len,
++                            uint32_t pts, uint32_t width, uint32_t height)
+ {
+     if (slot < 0 || slot >= SHM_SLOTS || len > s->shm_slot)
+         return -1;
+@@ -1423,7 +1442,7 @@ static int shm_publish_slot(Session *s, int slot, size_t len, uint32_t pts)
+      * inline frame header, so both delivery modes expose identical pairing
+      * information to the bridge. */
+     uint32_t msg[6] = {
+-        htonl((uint32_t)s->w), htonl((uint32_t)s->h),
++        htonl(width), htonl(height),
+         htonl(SHMFRAME_SENTINEL),
+         htonl((uint32_t)slot), htonl((uint32_t)len),
+         htonl(pts)
+@@ -1450,7 +1469,7 @@ static int send_frame_shm(Session *s, const uint8_t *data, size_t len,
+     if (slot < 0)
+         return slot;
+     memcpy(shm_slot_data(s, slot), data, len);
+-    return shm_publish_slot(s, slot, len, pts);
++    return shm_publish_slot(s, slot, len, pts, (uint32_t)s->w, (uint32_t)s->h);
+ }
+
+ /*
+@@ -1683,7 +1702,117 @@ static int send_frame_shm_i420(Session *s, const uint8_t *data, size_t len,
+         dlog(1, "[%d] I420 to NV12 conversion failed for SHM frame", s->id);
+         return -1;
+     }
+-    return shm_publish_slot(s, slot, out_len, pts);
++    return shm_publish_slot(s, slot, out_len, pts, (uint32_t)s->w, (uint32_t)s->h);
++}
++
++/* The selected API 36 decoder reports a linear buffer with Y starting at
++ * byte zero and UV at pitch * slice_height. Publish only visible rows so
++ * codec-owned padding is never copied into a client-accessible slot. */
++static int send_p010_frame(Session *s, size_t index, AMediaCodecBufferInfo info)
++{
++    size_t capacity = 0;
++    const uint8_t *data = AMediaCodec_getOutputBuffer(s->codec, index, &capacity);
++    if (!data || info.offset != 0 || info.size <= 0 || (size_t)info.size > capacity)
++        return -1;
++
++    AMediaFormat *format = AMediaCodec_getBufferFormat(s->codec, index);
++    int32_t color = 0, pitch = 0, slice = 0, left = -1, top = -1, right = -1, bottom = -1;
++    bool valid = format &&
++        AMediaFormat_getInt32(format, TVA_MF_KEY_COLOR_FORMAT, &color) &&
++        AMediaFormat_getInt32(format, TVA_MF_KEY_STRIDE, &pitch) &&
++        AMediaFormat_getInt32(format, TVA_MF_KEY_SLICE_HEIGHT, &slice) &&
++        AMediaFormat_getRect(format, TVA_MF_KEY_DISPLAY_CROP, &left, &top, &right, &bottom);
++    if (format)
++        AMediaFormat_delete(format);
++    if (!valid || color != COLOR_FORMAT_YUVP010 || pitch <= 0 || slice <= 0 ||
++        left < 0 || top < 0 || right < left || bottom < top ||
++        ((pitch | left | top) & 1) || !(right & 1) || !(bottom & 1) ||
++        right >= pitch / 2 || bottom >= slice)
++        return -1;
++
++    struct tva_p010_format packed = {
++        .fourcc = TVA_FORMAT_P010,
++        .width = (uint32_t)(right - left + 1),
++        .height = (uint32_t)(bottom - top + 1),
++    };
++    if (packed.width > TVA_MAX_P010_WIDTH || packed.height > TVA_MAX_P010_HEIGHT)
++        return -1;
++    packed.y_pitch = packed.uv_pitch = packed.width * 2;
++    packed.uv_offset = packed.y_pitch * packed.height;
++    uint32_t bytes = tva_p010_frame_size(&packed);
++    uint64_t y_first = (uint64_t)top * pitch + (uint32_t)left * 2;
++    uint64_t uv_first = (uint64_t)slice * pitch +
++                        (uint64_t)(top / 2) * pitch + (uint32_t)left * 2;
++    uint64_t uv_end = uv_first + (uint64_t)(packed.height / 2 - 1) * pitch + packed.uv_pitch;
++    if (!bytes || uv_end > (uint32_t)info.size || info.presentationTimeUs < PTS_UNIT_SCALE ||
++        (uint64_t)info.presentationTimeUs / PTS_UNIT_SCALE > UINT32_MAX ||
++        (s->xfer == XFER_SHM && bytes > s->shm_slot))
++        return -1;
++
++    if (!s->fmt_sent || s->p010.width != packed.width || s->p010.height != packed.height) {
++        const uint32_t words[] = {
++            0, htonl(CAP_FRAME_PTS), htonl(P010_FMTDESC_SENTINEL),
++            htonl(packed.fourcc), htonl(packed.width), htonl(packed.height),
++            htonl(packed.y_pitch), htonl(packed.uv_pitch),
++            htonl(packed.y_offset), htonl(packed.uv_offset),
++        };
++        int rc = send_all(s->fd, words, sizeof(words));
++        if (rc < 0)
++            return rc;
++        s->p010 = packed;
++        s->fmt_sent = 1;
++        dlog(2, "[%d] P010 crop=%d,%d..%d,%d pitch=%d slice=%d bytes=%d",
++             s->id, left, top, right, bottom, pitch, slice, info.size);
++    }
++
++    uint32_t pts = (uint32_t)(info.presentationTimeUs / PTS_UNIT_SCALE);
++    bool tight = y_first == 0 && uv_first == packed.uv_offset &&
++                 (uint32_t)pitch == packed.y_pitch;
++    if (s->xfer != XFER_SHM && tight) {
++        const uint32_t hdr[] = { htonl(packed.width), htonl(packed.height),
++                                 htonl(bytes), htonl(pts) };
++        int rc = send_all(s->fd, hdr, sizeof(hdr));
++        return rc < 0 ? rc : send_all(s->fd, data, bytes);
++    }
++
++    int slot = -1;
++    uint8_t *dst;
++    if (s->xfer == XFER_SHM) {
++        slot = shm_claim_slot(s);
++        if (slot < 0)
++            return slot;
++        dst = shm_slot_data(s, slot);
++    } else {
++        if (s->convert_cap < bytes) {
++            uint8_t *buffer = realloc(s->convert_buf, bytes);
++            if (!buffer)
++                return -1;
++            s->convert_buf = buffer;
++            s->convert_cap = bytes;
++        }
++        dst = s->convert_buf;
++    }
++
++    if (tight) {
++        memcpy(dst, data, bytes);
++    } else {
++        for (uint32_t row = 0; row < packed.height; row++)
++            memcpy(dst + (size_t)row * packed.y_pitch,
++                   data + y_first + (size_t)row * pitch, packed.y_pitch);
++        for (uint32_t row = 0; row < packed.height / 2; row++)
++            memcpy(dst + packed.uv_offset + (size_t)row * packed.uv_pitch,
++                   data + uv_first + (size_t)row * pitch, packed.uv_pitch);
++    }
++
++    if (slot >= 0) {
++        /* P010 SHM frames carry visible, rather than configured, dimensions. */
++        return shm_publish_slot(s, slot, bytes, pts, packed.width, packed.height);
++    }
++
++    const uint32_t hdr[] = { htonl(packed.width), htonl(packed.height),
++                             htonl(bytes), htonl(pts) };
++    int rc = send_all(s->fd, hdr, sizeof(hdr));
++    return rc < 0 ? rc : send_all(s->fd, dst, bytes);
+ }
+
+ /*
+@@ -1710,12 +1839,31 @@ static void *output_thread(void *arg)
+              * any frame.  Normally FORMAT_CHANGED arrives first, but do not
+              * depend on it: if the decoder yields a frame directly, send
+              * the descriptor from known values to keep the client aligned. */
+-            if (!s->fmt_sent && info.size > 0) {
++            if (s->codec_id != CODEC_HEVC_MAIN10 && !s->fmt_sent && info.size > 0) {
+                 if (send_format_desc(s) == 0)
+                     dlog(2, "[%d] format descriptor sent late (FORMAT_CHANGED had not arrived)", s->id);
+             }
+
+-            if (info.size > 0 && !s->stop) {
++            if (s->codec_id == CODEC_HEVC_MAIN10) {
++                if (info.size > 0 && !(info.flags & FLAG_CODEC_CONFIG) && !s->stop) {
++                    int rc = send_p010_frame(s, (size_t)oi, info);
++                    if (rc < 0) {
++                        dlog(1, "[%d] P010 frame delivery failed: %d", s->id, rc);
++                        session_abort(s);
++                    } else {
++                        if (s->decoder_timing) {
++                            int64_t delivered_ns = monotonic_ns();
++                            uint32_t unit = (uint32_t)(info.presentationTimeUs / PTS_UNIT_SCALE);
++                            dlog(1, "[%d] mmga-decode-output unit=%" PRIu32
++                                    " dequeue_ns=%" PRId64
++                                    " delivered_ns=%" PRId64 " transport=%s",
++                                 s->id, unit, dequeue_ns, delivered_ns,
++                                 s->xfer == XFER_SHM ? "shm" : "inline");
++                        }
++                        s->frames_out++;
++                    }
++                }
++            } else if (info.size > 0 && !s->stop) {
+                 size_t osz;
+                 uint8_t *ob = AMediaCodec_getOutputBuffer(s->codec, oi, &osz);
+                 if (ob) {
+@@ -1851,6 +1999,10 @@ static void *output_thread(void *arg)
+                 break;
+             }
+         } else if (oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
++            if (s->codec_id == CODEC_HEVC_MAIN10) {
++                s->fmt_sent = 0;
++                continue;
++            }
+             AMediaFormat *of = AMediaCodec_getOutputFormat(s->codec);
+             if (of) {
+                 int w = s->w, h = s->h;
+@@ -2484,7 +2636,13 @@ static void *session_thread(void *arg)
+     if (!getenv("DMD_NO_PICTURE_ORDER"))
+         AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+
+-    s->codec = AMediaCodec_createDecoderByType(s->mime);
++    if (s->codec_id == CODEC_HEVC_MAIN10) {
++        AMediaFormat_setInt32(fmt, "profile", 2); /* HEVCProfileMain10 */
++        AMediaFormat_setInt32(fmt, TVA_MF_KEY_COLOR_FORMAT, COLOR_FORMAT_YUVP010);
++        s->codec = AMediaCodec_createCodecByName(hevc_p010_decoder);
++    } else {
++        s->codec = AMediaCodec_createDecoderByType(s->mime);
++    }
+     if (s->codec) {
+         char *decoder_name = NULL;
+         if (AMediaCodec_getName(s->codec, &decoder_name) == AMEDIA_OK && decoder_name) {
+@@ -2709,6 +2867,15 @@ int main(int argc, char **argv)
+
+     android_binder_threadpool_init();
+
++    const char *requested_decoder = getenv("TERMUX_VA_HEVC_P010_DECODER");
++    if (requested_decoder && *requested_decoder && android_get_device_api_level() >= 36) {
++        AMediaCodec *probe = AMediaCodec_createCodecByName(requested_decoder);
++        if (probe) {
++            AMediaCodec_delete(probe);
++            hevc_p010_decoder = requested_decoder;
++        }
++    }
++
+     if (pipe(wakefd) < 0) {
+         int pipe_errno = errno;
+         dlog(0, "pipe: %s", strerror(pipe_errno));

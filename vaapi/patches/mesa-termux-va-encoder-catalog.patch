@@ -1,0 +1,233 @@
+diff --git a/src/gallium/frontends/va/config.c b/src/gallium/frontends/va/config.c
+index 0f52d58..6427f88 100644
+--- a/src/gallium/frontends/va/config.c
++++ b/src/gallium/frontends/va/config.c
+@@ -35,9 +35,19 @@
+ #include "vl/vl_codec.h"
+ 
+ #include "va_private.h"
++#include "tva_bridge.h"
+ 
+ #include "util/u_handle_table.h"
+ 
++static bool
++vl_va_encoder_supported(VADriverContextP ctx, enum pipe_video_profile profile)
++{
++   vlVaDriver *drv = VL_VA_DRIVER(ctx);
++   return tva_bridge_encoder_allowed(profile, drv->tva_encoder_known,
++                                     drv->tva_encoder_hardware) &&
++          vl_codec_supported(VL_VA_PSCREEN(ctx), profile, true);
++}
++
+ static bool
+ vl_vpp_supported(struct pipe_screen *pscreen)
+ {
+@@ -66,7 +76,7 @@ vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_
+    pscreen = VL_VA_PSCREEN(ctx);
+    for (p = PIPE_VIDEO_PROFILE_MPEG2_SIMPLE; p < PIPE_VIDEO_PROFILE_MAX; ++p) {
+       if (vl_codec_supported(pscreen, p, false) ||
+-          vl_codec_supported(pscreen, p, true)) {
++          vl_va_encoder_supported(ctx, p)) {
+          vap = PipeToProfile(p);
+          if (vap != VAProfileNone)
+             profile_list[(*num_profiles)++] = vap;
+@@ -117,7 +127,7 @@ vlVaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
+ #endif
+ 
+    if (p != PIPE_VIDEO_PROFILE_AV1_MAIN || check_av1enc_support == true)
+-      if (vl_codec_supported(pscreen, p, true))
++      if (vl_va_encoder_supported(ctx, p))
+          entrypoint_list[(*num_entrypoints)++] = VAEntrypointEncSlice;
+ 
+    if (*num_entrypoints == 0)
+@@ -289,7 +299,7 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+             break;
+          }
+       } else if ((entrypoint == VAEntrypointEncSlice) &&
+-                 (vl_codec_supported(pscreen, ProfileToPipe(profile), true))) {
++                 (vl_va_encoder_supported(ctx, ProfileToPipe(profile)))) {
+          switch (attrib_list[i].type) {
+          case VAConfigAttribRTFormat:
+             value = get_screen_supported_va_rt_formats(pscreen,
+@@ -705,7 +715,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+    case VAEntrypointVLD:
+       if (!vl_codec_supported(pscreen, p, false)) {
+          FREE(config);
+-         if (!vl_codec_supported(pscreen, p, true))
++         if (!vl_va_encoder_supported(ctx, p))
+             return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+          else
+             return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+@@ -715,7 +725,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+       break;
+ 
+    case VAEntrypointEncSlice:
+-      if (!vl_codec_supported(pscreen, p, true)) {
++      if (!vl_va_encoder_supported(ctx, p)) {
+          FREE(config);
+          if (!vl_codec_supported(pscreen, p, false))
+             return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+@@ -729,7 +739,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+    default:
+       FREE(config);
+       if (!vl_codec_supported(pscreen, p, false) &&
+-          !vl_codec_supported(pscreen, p, true))
++          !vl_va_encoder_supported(ctx, p))
+          return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+       else
+          return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+index fbfb128..7752f49 100644
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -42,6 +42,7 @@
+ #endif
+ 
+ #include "tva_bridge.h"
++#include "tva_client.h"
+ 
+ #include <va/va_drmcommon.h>
+ 
+@@ -230,8 +231,10 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
+     * hooks entirely (freedreno, llvmpipe); fill them in directly on the
+     * screen so the init check below passes and capability queries answer
+     * for the bridge's codec set. */
+-   if (tva_bridge_active())
++   if (tva_bridge_active()) {
+       tva_bridge_screen_set_video_hooks(raw_pscreen);
++      tva_query_encoder_caps(&drv->tva_encoder_known, &drv->tva_encoder_hardware);
++   }
+ 
+    /* video cannot work if these are not supported */
+    if (!drv->vscreen->pscreen->get_video_param || !drv->vscreen->pscreen->is_video_format_supported) {
+diff --git a/src/gallium/frontends/va/tva_bridge.c b/src/gallium/frontends/va/tva_bridge.c
+index e8ac475..dd84eb0 100644
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -261,6 +261,17 @@ tva_encode_codec_id(enum pipe_video_profile profile)
+     }
+ }
+ 
++bool
++tva_bridge_encoder_allowed(enum pipe_video_profile profile,
++                           uint32_t known, uint32_t hardware)
++{
++    int id = tva_encode_codec_id(profile);
++    if (id < 0)
++        return true;
++    uint32_t bit = UINT32_C(1) << id;
++    return !(known & bit) || (hardware & bit);
++}
++
+ static int
+ tva_screen_get_video_param(struct pipe_screen *screen,
+                            enum pipe_video_profile profile,
+diff --git a/src/gallium/frontends/va/tva_bridge.h b/src/gallium/frontends/va/tva_bridge.h
+index c62f618..daff3a0 100644
+--- a/src/gallium/frontends/va/tva_bridge.h
++++ b/src/gallium/frontends/va/tva_bridge.h
+@@ -19,6 +19,8 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++
++#include "pipe/p_video_enums.h"
+ 
+ struct vl_screen;
+ struct pipe_context;
+@@ -54,6 +56,11 @@ void tva_bridge_finish_decode(struct pipe_video_codec *codec);
+  */
+ void tva_bridge_screen_set_video_hooks(struct pipe_screen *screen);
+ 
++/* Apply the daemon's per-profile hardware encoder catalog to VA queries.
++ * Unknown entries retain the bridge's existing behavior. */
++bool tva_bridge_encoder_allowed(enum pipe_video_profile profile,
++                                uint32_t known, uint32_t hardware);
++
+ /*
+  * Fill the multimedia context's create_video_codec /
+  * create_video_buffer(_with_modifiers) hooks with the bridge
+diff --git a/src/gallium/frontends/va/tva_client.c b/src/gallium/frontends/va/tva_client.c
+index e1c0da9..d9d2fde 100644
+--- a/src/gallium/frontends/va/tva_client.c
++++ b/src/gallium/frontends/va/tva_client.c
+@@ -487,6 +487,35 @@ static int unix_connect(struct tva_session *s, const char *path,
+     return 0;
+ }
+ 
++void tva_query_encoder_caps(uint32_t *known, uint32_t *hardware)
++{
++    const int timeout_ms = 250;
++    struct tva_session s = { .fd = -1, .log = tva_log_wanted() };
++    char endpoint[300];
++    const char *path = tva_default_endpoint(endpoint, sizeof(endpoint));
++    *known = 0;
++    *hardware = 0;
++    if (unix_connect(&s, path, timeout_ms, NULL) < 0)
++        return;
++
++    uint32_t request[6] = {
++        htonl(HELLO_MAGIC), htonl(3), htonl(TVA_ENCODER_CAPS_QUERY), 0, 0, 0,
++    };
++    uint32_t reply[3];
++    if (send_exact(&s, request, sizeof(request), timeout_ms) == TVA_OK &&
++        recv_exact(&s, reply, sizeof(reply), timeout_ms, timeout_ms) == TVA_OK &&
++        ntohl(reply[0]) == TVA_ENCODER_CAPS_MAGIC) {
++        uint32_t found = ntohl(reply[1]);
++        uint32_t available = ntohl(reply[2]);
++        if (!(available & ~found)) {
++            *known = found;
++            *hardware = available;
++        }
++    }
++    tva_c_log(&s, "encoder catalog: known=0x%x hardware=0x%x", *known, *hardware);
++    close(s.fd);
++}
++
+ /*
+  * Handshake.  Decoder requests are 24 bytes, all big-endian:
+  *   [4B magic][4B version][4B codec][4B width][4B height][4B xfer]
+diff --git a/src/gallium/frontends/va/tva_client.h b/src/gallium/frontends/va/tva_client.h
+index 9904d30..0ae247c 100644
+--- a/src/gallium/frontends/va/tva_client.h
++++ b/src/gallium/frontends/va/tva_client.h
+@@ -113,6 +113,9 @@ struct tva_session_config {
+ /* Fill cfg with defaults (H.264, inline, default timeouts). */
+ void tva_session_config_defaults(struct tva_session_config *cfg);
+ 
++/* Unknown capabilities (including legacy daemons) leave both masks zero. */
++void tva_query_encoder_caps(uint32_t *known, uint32_t *hardware);
++
+ /*
+  * Resolve the default endpoint the same way the daemon does, in container
+  * view:
+diff --git a/src/gallium/frontends/va/tva_protocol.h b/src/gallium/frontends/va/tva_protocol.h
+index 24ecb88..3ca6b01 100644
+--- a/src/gallium/frontends/va/tva_protocol.h
++++ b/src/gallium/frontends/va/tva_protocol.h
+@@ -84,6 +84,12 @@ extern "C" {
+ #define HELLO_VERSION 3
+ #define TVA_VERSION_MIN 2
+ 
++/* v3 base handshake with this reserved codec id and zero dimensions/xfer
++ * requests [magic][known profile bits][hardware profile bits] and closes.
++ * Bits use the encoder CodecId values. Legacy daemons reject the codec id. */
++#define TVA_ENCODER_CAPS_QUERY UINT32_MAX
++#define TVA_ENCODER_CAPS_MAGIC 0x54564145u /* TVAE */
++
+ /*
+  * Codec identifiers.  This is part of the wire protocol (handshake word 3).
+  * Values may only be APPENDED, never reordered or reused.
+diff --git a/src/gallium/frontends/va/va_private.h b/src/gallium/frontends/va/va_private.h
+index 9ebb94a..5bf65e4 100644
+--- a/src/gallium/frontends/va/va_private.h
++++ b/src/gallium/frontends/va/va_private.h
+@@ -347,6 +347,8 @@ typedef struct {
+    char vendor_string[256];
+ 
+    bool has_external_handles;
++   uint32_t tva_encoder_known;
++   uint32_t tva_encoder_hardware;
+ } vlVaDriver;
+ 
+ typedef struct {

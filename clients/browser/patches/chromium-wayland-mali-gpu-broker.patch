@@ -1,0 +1,27 @@
+--- a/content/common/gpu_pre_sandbox_hook_linux.cc
++++ b/content/common/gpu_pre_sandbox_hook_linux.cc
+@@ -18,2 +18,3 @@
+ #include "base/base_paths.h"
++#include "base/command_line.h"
+ #include "base/files/file_enumerator.h"
+@@ -28,2 +29,3 @@
+ #include "content/public/common/content_switches.h"
++#include "media/base/media_switches.h"
+ #include "media/gpu/buildflags.h"
+@@ -671,2 +673,16 @@
+   AddStandardGpuPermissions(&permissions);
++#if BUILDFLAG(IS_LINUX) && defined(ARCH_CPU_ARM64) && BUILDFLAG(USE_VAAPI)
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++          switches::kHardwareVideoDevicePath) == base::FilePath("/dev/mali0")) {
++    // Droidspaces Debian packages these libraries outside Chrome's directory.
++    for (const char* library : {
++             "/opt/mmga/mesa-26.3.0/gbm/dri_gbm.so",
++             "/opt/mmga/mesa-26.3.0/lib/aarch64-linux-gnu/gbm/dri_gbm.so",
++             "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
++             "/usr/lib/aarch64-linux-gnu/libEGL.so.1.1.0",
++         }) {
++      permissions.push_back(BrokerFilePermission::ReadOnly(library));
++    }
++  }
++#endif
+   return permissions;

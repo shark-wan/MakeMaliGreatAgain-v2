@@ -1,0 +1,120 @@
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -192,7 +192,7 @@
+
+         // Add command to current batch
+         err = m_command_batch->add_command(
+-            static_cast<cvk_command_batchable*>(cmd));
++            static_cast<cvk_command_batchable*>(cmd), event != nullptr);
+         if (err != CL_SUCCESS) {
+             return err;
+         }
+@@ -214,7 +214,7 @@
+         if (!cmd->is_built_before_enqueue()) {
+             // Build batchable command as non-batched (in its own command
+             // buffer)
+-            err = static_cast<cvk_command_batchable*>(cmd)->build();
++            err = static_cast<cvk_command_batchable*>(cmd)->build(event != nullptr);
+             if (err != CL_SUCCESS) {
+                 return err;
+             }
+@@ -1157,13 +1157,13 @@
+     return CL_SUCCESS;
+ }
+
+-cl_int cvk_command_batchable::build() {
++cl_int cvk_command_batchable::build(bool event_requested) {
+     m_command_buffer = std::make_unique<cvk_command_buffer>(m_queue);
+     if (!m_command_buffer->begin()) {
+         return CL_OUT_OF_RESOURCES;
+     }
+
+-    cl_int err = build(*m_command_buffer);
++    cl_int err = build(*m_command_buffer, event_requested);
+     if (err != CL_SUCCESS) {
+         return err;
+     }
+@@ -1175,7 +1175,8 @@
+     return CL_SUCCESS;
+ }
+
+-cl_int cvk_command_batchable::build(cvk_command_buffer& command_buffer) {
++cl_int cvk_command_batchable::build(cvk_command_buffer& command_buffer,
++                                    bool event_requested) {
+     CVK_ASSERT(m_command_buffer == nullptr ||
+                (*m_command_buffer == command_buffer));
+     // Create query pool
+@@ -1188,19 +1189,19 @@
+         0,                            // pipelineStatistics
+     };
+
+-    bool profiling = m_queue->has_property(CL_QUEUE_PROFILING_ENABLE);
++    // An internal completion event still tracks dependencies. Device timing
++    // is observable only if this enqueue exposes the event to a caller.
++    const bool profile_on_device = event_requested &&
++        m_queue->has_property(CL_QUEUE_PROFILING_ENABLE) &&
++        m_queue->profiling_on_device();
+
+-    if (profiling && m_queue->profiling_on_device()) {
++    if (profile_on_device) {
+         auto vkdev = m_queue->device()->vulkan_device();
+         auto res = vkCreateQueryPool(vkdev, &query_pool_create_info, nullptr,
+                                      &m_query_pool);
+         if (res != VK_SUCCESS) {
+             return CL_OUT_OF_RESOURCES;
+         }
+-    }
+-
+-    // Sample timestamp if profiling
+-    if (profiling && m_queue->profiling_on_device()) {
+         vkCmdResetQueryPool(command_buffer, m_query_pool, 0,
+                             NUM_POOL_QUERIES_PER_COMMAND);
+         vkCmdWriteTimestamp(command_buffer,
+@@ -1214,7 +1215,7 @@
+     }
+
+     // Sample timestamp if profiling
+-    if (profiling && m_queue->profiling_on_device()) {
++    if (profile_on_device) {
+         vkCmdWriteTimestamp(command_buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, m_query_pool,
+                             POOL_QUERY_CMD_END);
+--- a/src/queue.hpp
++++ b/src/queue.hpp
+@@ -736,14 +736,14 @@
+     CHECK_RETURN cl_int get_timestamp_query_results(cl_ulong* start,
+                                                     cl_ulong* end);
+
+-    CHECK_RETURN cl_int build();
+-    CHECK_RETURN cl_int build(cvk_command_buffer& cmdbuf);
++    CHECK_RETURN cl_int build(bool event_requested);
++    CHECK_RETURN cl_int build(cvk_command_buffer& cmdbuf, bool event_requested);
+     CHECK_RETURN virtual cl_int
+     build_batchable_inner(cvk_command_buffer& cmdbuf) = 0;
+
+     CHECK_RETURN cl_int set_profiling_info_end() {
+-        // If it has already been set, don't override it
+-        if (m_event->get_profiling_info(CL_PROFILING_COMMAND_END) != 0) {
++        if (m_query_pool == VK_NULL_HANDLE ||
++            m_event->get_profiling_info(CL_PROFILING_COMMAND_END) != 0) {
+             return CL_SUCCESS;
+         }
+         cl_ulong start_dev, end_dev;
+@@ -882,7 +882,7 @@
+     cvk_command_batch(cvk_command_queue* queue)
+         : cvk_command(CLVK_COMMAND_BATCH, queue) {}
+
+-    cl_int add_command(cvk_command_batchable* cmd) {
++    cl_int add_command(cvk_command_batchable* cmd, bool event_requested) {
+         if (!m_command_buffer) {
+             // Create command buffer and start recording on first call
+             m_command_buffer = std::make_unique<cvk_command_buffer>(m_queue);
+@@ -892,7 +892,7 @@
+         }
+         cvk_command_pool_lock_holder lock(m_queue);
+
+-        cl_int ret = cmd->build(*m_command_buffer);
++        cl_int ret = cmd->build(*m_command_buffer, event_requested);
+         if (ret != CL_SUCCESS) {
+             return ret;
+         }

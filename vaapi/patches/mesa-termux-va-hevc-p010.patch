@@ -1,0 +1,566 @@
+diff --git a/src/gallium/frontends/va/config.c b/src/gallium/frontends/va/config.c
+index 6427f88..4839b6d 100644
+--- a/src/gallium/frontends/va/config.c
++++ b/src/gallium/frontends/va/config.c
+@@ -36,6 +36,7 @@
+
+ #include "va_private.h"
+ #include "tva_bridge.h"
++#include "tva_protocol.h"
+
+ #include "util/u_handle_table.h"
+
+@@ -48,6 +49,16 @@ vl_va_encoder_supported(VADriverContextP ctx, enum pipe_video_profile profile)
+           vl_codec_supported(VL_VA_PSCREEN(ctx), profile, true);
+ }
+
++static bool
++vl_va_decoder_supported(VADriverContextP ctx, enum pipe_video_profile profile)
++{
++   vlVaDriver *drv = VL_VA_DRIVER(ctx);
++   if (drv->tva_bridge_decode && profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 &&
++       !(drv->tva_decoder_caps & TVA_DECODER_CAP_HEVC_MAIN10_P010))
++      return false;
++   return vl_codec_supported(VL_VA_PSCREEN(ctx), profile, false);
++}
++
+ static bool
+ vl_vpp_supported(struct pipe_screen *pscreen)
+ {
+@@ -75,7 +86,7 @@ vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_
+
+    pscreen = VL_VA_PSCREEN(ctx);
+    for (p = PIPE_VIDEO_PROFILE_MPEG2_SIMPLE; p < PIPE_VIDEO_PROFILE_MAX; ++p) {
+-      if (vl_codec_supported(pscreen, p, false) ||
++      if (vl_va_decoder_supported(ctx, p) ||
+           vl_va_encoder_supported(ctx, p)) {
+          vap = PipeToProfile(p);
+          if (vap != VAProfileNone)
+@@ -94,7 +105,6 @@ VAStatus
+ vlVaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
+                            VAEntrypoint *entrypoint_list, int *num_entrypoints)
+ {
+-   struct pipe_screen *pscreen;
+    enum pipe_video_profile p;
+    bool check_av1enc_support = false;
+
+@@ -117,8 +127,7 @@ vlVaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
+    if (p == PIPE_VIDEO_PROFILE_UNKNOWN)
+       return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+
+-   pscreen = VL_VA_PSCREEN(ctx);
+-   if (vl_codec_supported(pscreen, p, false))
++   if (vl_va_decoder_supported(ctx, p))
+       entrypoint_list[(*num_entrypoints)++] = VAEntrypointVLD;
+
+ #if VA_CHECK_VERSION(1, 16, 0)
+@@ -249,7 +258,7 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+    for (i = 0; i < num_attribs; ++i) {
+       unsigned int value;
+       if ((entrypoint == VAEntrypointVLD) &&
+-          (vl_codec_supported(pscreen, ProfileToPipe(profile), false))) {
++          (vl_va_decoder_supported(ctx, ProfileToPipe(profile)))) {
+          switch (attrib_list[i].type) {
+          case VAConfigAttribRTFormat:
+             /*
+@@ -713,7 +722,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+
+    switch (entrypoint) {
+    case VAEntrypointVLD:
+-      if (!vl_codec_supported(pscreen, p, false)) {
++      if (!vl_va_decoder_supported(ctx, p)) {
+          FREE(config);
+          if (!vl_va_encoder_supported(ctx, p))
+             return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+@@ -727,7 +736,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+    case VAEntrypointEncSlice:
+       if (!vl_va_encoder_supported(ctx, p)) {
+          FREE(config);
+-         if (!vl_codec_supported(pscreen, p, false))
++         if (!vl_va_decoder_supported(ctx, p))
+             return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+          else
+             return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+@@ -738,7 +747,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
+
+    default:
+       FREE(config);
+-      if (!vl_codec_supported(pscreen, p, false) &&
++      if (!vl_va_decoder_supported(ctx, p) &&
+           !vl_va_encoder_supported(ctx, p))
+          return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+       else
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+index 77017ef..c40af28 100644
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -233,6 +233,9 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
+     * for the bridge's codec set. */
+    if (tva_bridge_active()) {
+       tva_bridge_screen_set_video_hooks(raw_pscreen);
++      const char *p010 = os_get_option("TERMUX_VA_HEVC_P010");
++      if (p010 && !strcmp(p010, "1"))
++         drv->tva_decoder_caps = tva_query_decoder_caps();
+       tva_query_encoder_caps(&drv->tva_encoder_known, &drv->tva_encoder_hardware);
+    }
+
+diff --git a/src/gallium/frontends/va/decode.c b/src/gallium/frontends/va/decode.c
+index 6898adf..9ab8e91 100644
+--- a/src/gallium/frontends/va/decode.c
++++ b/src/gallium/frontends/va/decode.c
+@@ -31,6 +31,25 @@ handlePictureParameterBuffer(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *
+       break;
+
+    case PIPE_VIDEO_FORMAT_HEVC:
++      if (drv->tva_bridge_decode) {
++         const VAPictureParameterBufferHEVC *hevc = buf->data;
++         if (!hevc || buf->size < sizeof(*hevc) || buf->num_elements != 1)
++            return VA_STATUS_ERROR_INVALID_BUFFER;
++         bool main10 = context->templat.profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10;
++         unsigned depth = main10 ? 2 : 0;
++         if (hevc->bit_depth_luma_minus8 != depth || hevc->bit_depth_chroma_minus8 != depth)
++            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++         if (main10) {
++            if (!context->target || context->target->buffer_format != PIPE_FORMAT_P010 ||
++                hevc->pic_fields.bits.chroma_format_idc != 1)
++               return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++            /* VA does not carry HEVC's conformance-window offsets. Equal
++             * dimensions permit the initial aligned-frame control only. */
++            if (hevc->pic_width_in_luma_samples != context->templat.width ||
++                hevc->pic_height_in_luma_samples != context->templat.height)
++               return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
++         }
++      }
+       vlVaHandlePictureParameterBufferHEVC(drv, context, buf);
+       break;
+
+diff --git a/src/gallium/frontends/va/image.c b/src/gallium/frontends/va/image.c
+index 5095676..4f705f7 100644
+--- a/src/gallium/frontends/va/image.c
++++ b/src/gallium/frontends/va/image.c
+@@ -38,6 +38,7 @@
+ #include "vl/vl_video_buffer.h"
+
+ #include "va_private.h"
++#include "tva_protocol.h"
+
+ static const VAImageFormat formats[] =
+ {
+@@ -105,13 +106,19 @@ vlVaQueryImageFormats(VADriverContextP ctx, VAImageFormat *format_list, int *num
+    if (!(format_list && num_formats))
+       return VA_STATUS_ERROR_INVALID_PARAMETER;
+
++   vlVaDriver *drv = VL_VA_DRIVER(ctx);
+    *num_formats = 0;
+    pscreen = VL_VA_PSCREEN(ctx);
+    for (i = 0; i < ARRAY_SIZE(formats); ++i) {
+       format = VaFourccToPipeFormat(formats[i].fourcc);
+-      if (pscreen->is_video_format_supported(pscreen, format,
+-          PIPE_VIDEO_PROFILE_UNKNOWN,
+-          PIPE_VIDEO_ENTRYPOINT_BITSTREAM))
++      enum pipe_video_profile profile = PIPE_VIDEO_PROFILE_UNKNOWN;
++      if (drv->tva_bridge_decode && format == PIPE_FORMAT_P010) {
++         if (!(drv->tva_decoder_caps & TVA_DECODER_CAP_HEVC_MAIN10_P010))
++            continue;
++         profile = PIPE_VIDEO_PROFILE_HEVC_MAIN_10;
++      }
++      if (pscreen->is_video_format_supported(pscreen, format, profile,
++                                             PIPE_VIDEO_ENTRYPOINT_BITSTREAM))
+          format_list[(*num_formats)++] = formats[i];
+    }
+
+diff --git a/src/gallium/frontends/va/tva_bridge.c b/src/gallium/frontends/va/tva_bridge.c
+index 9adacec..f5022e3 100644
+--- a/src/gallium/frontends/va/tva_bridge.c
++++ b/src/gallium/frontends/va/tva_bridge.c
+@@ -203,6 +203,7 @@ tva_profile_supported(enum pipe_video_profile profile)
+     case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH:
+         return !tva_avc_disabled();
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN:
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
+         return !tva_hevc_disabled();
+     case PIPE_VIDEO_PROFILE_VP9_PROFILE0:
+         return !tva_vp9_disabled();
+@@ -231,6 +232,8 @@ tva_encode_profile_supported(enum pipe_video_profile profile)
+ static int
+ tva_codec_id(enum pipe_video_profile profile)
+ {
++    if (profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10)
++        return CODEC_HEVC_MAIN10;
+     switch (u_reduce_video_profile(profile)) {
+     case PIPE_VIDEO_FORMAT_MPEG4_AVC:
+         return CODEC_H264;
+@@ -367,9 +370,9 @@ tva_screen_get_video_param(struct pipe_screen *screen,
+         case PIPE_VIDEO_CAP_MIN_HEIGHT:
+             return 96;
+         case PIPE_VIDEO_CAP_MAX_WIDTH:
+-            return 8192;
++            return profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 ? TVA_MAX_P010_WIDTH : 8192;
+         case PIPE_VIDEO_CAP_MAX_HEIGHT:
+-            return 4320;
++            return profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 ? TVA_MAX_P010_HEIGHT : 4320;
+         case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
+             return 1;
+         case PIPE_VIDEO_CAP_SKIP_CLEAR_SURFACE:
+@@ -424,8 +427,12 @@ tva_screen_is_video_format_supported(struct pipe_screen *screen,
+         (profile != PIPE_VIDEO_PROFILE_UNKNOWN &&
+          !tva_profile_supported(profile)))
+         return false;
+-    if (format != PIPE_FORMAT_NV12)
++    if (profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10) {
++        if (format != PIPE_FORMAT_P010)
++            return false;
++    } else if (format != PIPE_FORMAT_NV12) {
+         return false;
++    }
+     return vl_video_buffer_is_format_supported(screen, format, profile,
+                                                entrypoint);
+ }
+@@ -457,6 +464,7 @@ struct tva_pending {
+     size_t staging_size;
+     int64_t received_ns;
+     int64_t ready_ns;
++    struct tva_p010_format p010;
+     uint32_t frame_width;
+     uint32_t frame_height;
+     int stride;
+@@ -708,7 +716,7 @@ tva_is_param_set(int codec_id, const uint8_t *b, size_t len)
+         int t = tva_nalu_type(b, len);
+         return (t == 7 || t == 8);
+     }
+-    if (codec_id == CODEC_HEVC) {
++    if (codec_base_id(codec_id) == CODEC_HEVC) {
+         size_t off = 0;
+         if (len >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) off = 4;
+         else if (len >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1) off = 3;
+@@ -1822,9 +1830,36 @@ tva_probe_resource(struct pipe_context *pipe, struct pipe_resource *res,
+     pipe->texture_unmap(pipe, transfer);
+ }
+
++static bool
++tva_copy_p010_frame(struct tva_codec *c, struct tva_pending *p)
++{
++    const struct tva_p010_format *f = &p->p010;
++    struct pipe_resource *y = p->resources[0];
++    struct pipe_resource *uv = p->resources[1];
++    struct pipe_context *pipe = c->pipe;
++    uint32_t bytes = tva_p010_frame_size(f);
++    if (!pipe || !p->staging || !bytes || bytes != p->staging_size ||
++        !y || y->format != PIPE_FORMAT_R16_UNORM ||
++        !uv || uv->format != PIPE_FORMAT_R16G16_UNORM ||
++        f->width != c->base.width || f->height != c->base.height ||
++        y->width0 < f->width || y->height0 < f->height ||
++        uv->width0 < f->width / 2 || uv->height0 < f->height / 2)
++        return false;
++
++    const bool cpu_copy = tva_cpu_copy_enabled() && pipe->texture_map &&
++                          pipe->texture_unmap;
++    return tva_copy_plane(pipe, y, p->staging + f->y_offset,
++                          f->width, f->height, f->y_pitch) &&
++           tva_copy_plane(pipe, uv, p->staging + f->uv_offset,
++                          f->width / 2, f->height / 2, f->uv_pitch) &&
++           (cpu_copy || tva_flush_copy(pipe));
++}
++
+ static bool
+ tva_copy_frame(struct tva_codec *c, struct tva_pending *p)
+ {
++    if (p->p010.fourcc == TVA_FORMAT_P010)
++        return tva_copy_p010_frame(c, p);
+     const uint64_t copy_start_ns = os_time_get_nano();
+     if (!p->staging || !p->resources[0] || !p->resources[1] ||
+         !p->frame_width || !p->frame_height || p->stride <= 0 ||
+@@ -1985,6 +2020,7 @@ tva_reader_thread(void *param)
+             continue;
+         }
+         p->received_ns = received_ns;
++        p->p010 = f.p010;
+         p->frame_width = f.width;
+         p->frame_height = f.height;
+         p->stride = f.stride;
+@@ -1999,7 +2035,7 @@ tva_reader_thread(void *param)
+          * hidden references.  It is enabled by default for the validated
+          * linear resources; DMD_VA_READER_COPY=0 opts out.  A failed direct
+          * map falls back to the staged application-thread copy below. */
+-        if (tva_reader_copy_enabled() && tva_cpu_copy_enabled() &&
++        if (!f.p010.fourcc && tva_reader_copy_enabled() && tva_cpu_copy_enabled() &&
+             tva_copy_frame_direct(c, p, f.data, f.size)) {
+             if (c->decoder_timing)
+                 p->ready_ns = os_time_get_nano();
+diff --git a/src/gallium/frontends/va/tva_client.c b/src/gallium/frontends/va/tva_client.c
+index 4d2930d..74e39eb 100644
+--- a/src/gallium/frontends/va/tva_client.c
++++ b/src/gallium/frontends/va/tva_client.c
+@@ -86,6 +86,8 @@ struct tva_session {
+     volatile int cancelled; /* abortive cancel requested by the owner */
+
+     struct tva_format fmt;
++    struct tva_p010_format p010;
++    uint32_t p010_size;
+     struct tva_error  err;
+
+     /* Inline-mode receive buffer (reused, grown on demand) */
+@@ -543,6 +545,28 @@ void tva_query_encoder_caps(uint32_t *known, uint32_t *hardware)
+     close(s.fd);
+ }
+
++uint32_t tva_query_decoder_caps(void)
++{
++    const int timeout_ms = 250;
++    struct tva_session s = { .fd = -1, .log = tva_log_wanted() };
++    char endpoint[300];
++    const char *path = tva_default_endpoint(endpoint, sizeof(endpoint));
++    if (unix_connect(&s, path, timeout_ms, NULL) < 0)
++        return 0;
++
++    const uint32_t request[6] = {
++        htonl(HELLO_MAGIC), htonl(HELLO_VERSION), htonl(TVA_DECODER_CAPS_QUERY), 0, 0, 0,
++    };
++    uint32_t reply[3], caps = 0;
++    if (send_exact(&s, request, sizeof(request), timeout_ms) == TVA_OK &&
++        recv_exact(&s, reply, sizeof(reply), timeout_ms, timeout_ms) == TVA_OK &&
++        ntohl(reply[0]) == TVA_DECODER_CAPS_MAGIC && reply[2] == 0)
++        caps = ntohl(reply[1]);
++
++    close(s.fd);
++    return caps;
++}
++
+ /*
+  * Handshake.  Decoder requests are 24 bytes, all big-endian:
+  *   [4B magic][4B version][4B codec][4B width][4B height][4B xfer]
+@@ -836,7 +860,7 @@ struct tva_session *tva_session_create(const struct tva_session_config *cfg,
+          * unaffected by the version.
+          */
+         if (s->err.code == TVA_ERR_REJECTED && s->err.handshake_status == 1 &&
+-            HELLO_VERSION > TVA_VERSION_MIN) {
++            cfg->codec != CODEC_HEVC_MAIN10 && HELLO_VERSION > TVA_VERSION_MIN) {
+             tva_c_log(s, "daemon does not accept protocol v%u, retrying with v2"
+                          " (inode check will be skipped)",
+                       (unsigned)HELLO_VERSION);
+@@ -920,7 +944,7 @@ int tva_session_send_unit(struct tva_session *s, const void *data, size_t len)
+      * start codes make the decoder silently swallow everything and produce
+      * no frames - fail here instead.  VP8/VP9 is the opposite: adding start
+      * codes would corrupt the frame, so none are ever added. */
+-    if (s->codec == CODEC_H264 || s->codec == CODEC_HEVC) {
++    if (s->codec == CODEC_H264 || codec_base_id(s->codec) == CODEC_HEVC) {
+         const uint8_t *b = data;
+         int sc3 = (len >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1);
+         int sc4 = (len >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1);
+@@ -1036,6 +1060,7 @@ int tva_session_receive_packet(struct tva_session *s, void *data,
+  * self-consistent geometry. */
+ static void frame_apply_format(const struct tva_session *s, struct tva_frame *f)
+ {
++    f->p010         = s->p010;
+     f->unit_seq     = s->last_pts;
+     f->stride       = s->fmt.stride;
+     f->slice_height = s->fmt.slice_height;
+@@ -1045,6 +1070,51 @@ static void frame_apply_format(const struct tva_session *s, struct tva_frame *f)
+     f->crop_bottom  = s->fmt.crop_bottom;
+ }
+
++static int recv_p010_format(struct tva_session *s, uint32_t width,
++                           uint32_t caps, int timeout_ms)
++{
++    uint32_t words[P010_FMTDESC_WORDS];
++    if (s->codec != CODEC_HEVC_MAIN10 || width != 0 || !(caps & CAP_FRAME_PTS))
++        return sess_err(s, TVA_ERR_PROTOCOL, "unexpected P010 format header", 0);
++    int result = recv_exact(s, words, sizeof(words), timeout_ms, timeout_ms);
++    if (result == TVA_EOS)
++        return sess_err(s, TVA_ERR_PROTOCOL, "P010 format block truncated", 0);
++    if (result != TVA_OK)
++        return result;
++
++    struct tva_p010_format f = {
++        .fourcc = ntohl(words[0]),
++        .width = ntohl(words[1]),
++        .height = ntohl(words[2]),
++        .y_pitch = ntohl(words[3]),
++        .uv_pitch = ntohl(words[4]),
++        .y_offset = ntohl(words[5]),
++        .uv_offset = ntohl(words[6]),
++    };
++    uint32_t size = tva_p010_frame_size(&f);
++    if (!size || (s->shm_base && size > s->shm_slot_bytes))
++        return sess_err(s, TVA_ERR_PROTOCOL, "invalid P010 format geometry", 0);
++
++    s->caps = caps;
++    s->p010 = f;
++    s->p010_size = size;
++    s->fmt.buf_width = f.width;
++    s->fmt.buf_height = f.height;
++    s->fmt.crop_right = f.width - 1;
++    s->fmt.crop_bottom = f.height - 1;
++    s->fmt.valid = 1;
++    s->fmt.changes++;
++    return TVA_OK;
++}
++
++static bool valid_p010_frame(const struct tva_session *s, uint32_t w,
++                             uint32_t h, uint32_t size)
++{
++    return s->codec != CODEC_HEVC_MAIN10 ||
++           (s->last_pts && s->p010_size && size == s->p010_size &&
++            w == s->p010.width && h == s->p010.height);
++}
++
+ int tva_session_next_frame(struct tva_session *s, struct tva_frame *out,
+                            int timeout_ms)
+ {
+@@ -1081,7 +1151,17 @@ int tva_session_next_frame(struct tva_session *s, struct tva_frame *out,
+         memcpy(&sz_be, hdr + 8, 4);
+         uint32_t w = ntohl(w_be), h = ntohl(h_be), sz = ntohl(sz_be);
+
++        if (sz == P010_FMTDESC_SENTINEL) {
++            r = recv_p010_format(s, w, h, rest_to);
++            if (r != TVA_OK)
++                return r;
++            first_to = rest_to;
++            continue;
++        }
++
+         if (sz == FMTDESC_SENTINEL) {
++            if (s->codec == CODEC_HEVC_MAIN10)
++                return sess_err(s, TVA_ERR_PROTOCOL, "NV12 format on a P010 session", 0);
+             /* word 2 is the capability flags (0 on legacy daemons) */
+             s->caps = h;
+             /* [0][caps][0xFFFFFFFF] is followed by 8 big-endian words */
+@@ -1144,6 +1224,10 @@ int tva_session_next_frame(struct tva_session *s, struct tva_frame *out,
+                 return sess_err(s, TVA_ERR_PROTOCOL, "SHM slot out of range", 0);
+             if ((size_t)dlen > s->shm_slot_bytes)
+                 return sess_err(s, TVA_ERR_PROTOCOL, "SHM frame exceeds the slot size", 0);
++            if (!valid_p010_frame(s, w, h, dlen) ||
++                (s->codec == CODEC_HEVC_MAIN10 &&
++                 __atomic_load_n(shm_state_word(s, slot), __ATOMIC_ACQUIRE) != 1))
++                return sess_err(s, TVA_ERR_PROTOCOL, "invalid P010 SHM frame", 0);
+
+             memset(out, 0, sizeof(*out));
+             out->data = s->shm_base + SHM_CTRL_BYTES
+@@ -1177,7 +1261,10 @@ int tva_session_next_frame(struct tva_session *s, struct tva_frame *out,
+
+         if (sz == 0)
+             return sess_err(s, TVA_ERR_PROTOCOL, "frame length is 0", 0);
+-        if (sz > TVA_MAX_FRAME_BYTES || w > 16384 || h > 16384)
++        if (!valid_p010_frame(s, w, h, sz))
++            return sess_err(s, TVA_ERR_PROTOCOL, "invalid P010 inline frame", 0);
++        if ((s->codec != CODEC_HEVC_MAIN10 && sz > TVA_MAX_FRAME_BYTES) ||
++            w > 16384 || h > 16384)
+             return sess_err(s, TVA_ERR_PROTOCOL, "unreasonable frame header values", 0);
+
+         r = ensure_rbuf(s, sz);
+diff --git a/src/gallium/frontends/va/tva_client.h b/src/gallium/frontends/va/tva_client.h
+index 0ae247c..5018aa3 100644
+--- a/src/gallium/frontends/va/tva_client.h
++++ b/src/gallium/frontends/va/tva_client.h
+@@ -115,6 +115,7 @@ void tva_session_config_defaults(struct tva_session_config *cfg);
+
+ /* Unknown capabilities (including legacy daemons) leave both masks zero. */
+ void tva_query_encoder_caps(uint32_t *known, uint32_t *hardware);
++uint32_t tva_query_decoder_caps(void);
+
+ /*
+  * Resolve the default endpoint the same way the daemon does, in container
+@@ -175,6 +176,7 @@ int tva_format_display_height(const struct tva_format *fmt);
+  * daemon judge the client stuck (~15s slot timeout) - release is mandatory.
+  */
+ struct tva_frame {
++    struct tva_p010_format p010; /* FourCC zero for legacy NV12 output */
+     uint8_t *data;
+     size_t   size;
+
+diff --git a/src/gallium/frontends/va/tva_protocol.h b/src/gallium/frontends/va/tva_protocol.h
+index 36e809a..71f6e93 100644
+--- a/src/gallium/frontends/va/tva_protocol.h
++++ b/src/gallium/frontends/va/tva_protocol.h
+@@ -90,6 +90,13 @@ extern "C" {
+ #define TVA_ENCODER_CAPS_QUERY UINT32_MAX
+ #define TVA_ENCODER_CAPS_MAGIC 0x54564145u /* TVAE */
+
++/* Experimental decoder-capability query on the v3 base handshake with
++ * zero dimensions/xfer. Reply is [magic][capabilities][reserved=0].
++ * Before device qualification, the daemon returns zero unless opted in. */
++#define TVA_DECODER_CAPS_QUERY (UINT32_MAX - 1)
++#define TVA_DECODER_CAPS_MAGIC 0x54564144u /* TVAD */
++#define TVA_DECODER_CAP_HEVC_MAIN10_P010 UINT32_C(1)
++
+ /*
+  * Codec identifiers.  This is part of the wire protocol (handshake word 3).
+  * Values may only be APPENDED, never reordered or reused.
+@@ -112,6 +119,8 @@ typedef enum {
+     CODEC_H264_BASELINE_ENC = 8,
+     CODEC_H264_MAIN_ENC     = 9,
+     CODEC_H264_HIGH_ENC     = 10,
++    /* Explicit HEVC Main 10 with linear P010 output, v3 only. */
++    CODEC_HEVC_MAIN10 = 11,
+     CODEC_MAX
+ } CodecId;
+
+@@ -126,7 +135,7 @@ static inline int codec_base_id(int codec)
+ {
+     return (codec == CODEC_H264_ENC || codec == CODEC_H264_BASELINE_ENC ||
+             codec == CODEC_H264_MAIN_ENC || codec == CODEC_H264_HIGH_ENC) ? CODEC_H264 :
+-           codec == CODEC_HEVC_ENC ? CODEC_HEVC :
++           (codec == CODEC_HEVC_ENC || codec == CODEC_HEVC_MAIN10) ? CODEC_HEVC :
+            codec == CODEC_VP9_ENC ? CODEC_VP9 : codec;
+ }
+
+@@ -176,6 +185,47 @@ typedef enum {
+ #define SHMFRAME_SENTINEL  0xFFFFFFFEu   /* followed by [slot][len][pts] in one
+                                            * 24-byte SHM control message */
+
++/* HEVC Main 10 carries the P010 format descriptor before its first frame
++ * and on layout changes. The [0][caps][sentinel] header is followed by 7
++ * big-endian words in this order. Geometry describes the visible frame;
++ * pitch and plane offsets are in bytes from the start of the payload.
++ * Frame and SHM slot notifications retain the v3 framing. */
++#define P010_FMTDESC_SENTINEL 0xFFFFFFFDu
++#define P010_FMTDESC_WORDS 7
++#define TVA_FORMAT_P010 0x30313050u /* DRM FourCC P010 */
++#define TVA_MAX_P010_WIDTH 4096u
++#define TVA_MAX_P010_HEIGHT 2176u
++#define TVA_MAX_P010_BYTES (128u * 1024u * 1024u)
++
++struct tva_p010_format {
++    uint32_t fourcc;
++    uint32_t width;
++    uint32_t height;
++    uint32_t y_pitch;
++    uint32_t uv_pitch;
++    uint32_t y_offset;
++    uint32_t uv_offset;
++};
++
++/* End of the last visible chroma row, or zero for invalid geometry.
++ * The current sender publishes tightly packed planes to avoid disclosing
++ * storage padding. Accept validated pitch/offsets from future senders. */
++static inline uint32_t tva_p010_frame_size(const struct tva_p010_format *f)
++{
++    uint32_t w = f->width, h = f->height;
++    if (f->fourcc != TVA_FORMAT_P010 || !w || !h ||
++        w > TVA_MAX_P010_WIDTH || h > TVA_MAX_P010_HEIGHT || ((w | h) & 1) ||
++        f->y_pitch < w * 2 || f->uv_pitch < w * 2 ||
++        ((f->y_pitch | f->y_offset) & 1) || ((f->uv_pitch | f->uv_offset) & 3))
++        return 0;
++
++    uint64_t y_end = f->y_offset + (uint64_t)(h - 1) * f->y_pitch + w * 2;
++    uint64_t uv_end = f->uv_offset + (uint64_t)(h / 2 - 1) * f->uv_pitch + w * 2;
++    if (y_end > f->uv_offset || uv_end > TVA_MAX_P010_BYTES)
++        return 0;
++    return (uint32_t)uv_end;
++}
++
+ /* Capability flag in format-block header word 2: every frame header carries
+  * a 4th field = input unit index (round-tripped through MediaCodec PTS). */
+ #define CAP_FRAME_PTS 0x00000001u
+diff --git a/src/gallium/frontends/va/va_private.h b/src/gallium/frontends/va/va_private.h
+index acf62bc..6f3096b 100644
+--- a/src/gallium/frontends/va/va_private.h
++++ b/src/gallium/frontends/va/va_private.h
+@@ -350,6 +350,7 @@ typedef struct {
+    char vendor_string[256];
+
+    bool has_external_handles;
++   uint32_t tva_decoder_caps;
+    uint32_t tva_encoder_known;
+    uint32_t tva_encoder_hardware;
+ } vlVaDriver;

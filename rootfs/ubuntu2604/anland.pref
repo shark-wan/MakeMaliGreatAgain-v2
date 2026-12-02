@@ -1,0 +1,3 @@
+Package: kwin-common kwin-data kwin-wayland libkwin6 xwayland
+Pin: release o=Ubuntu
+Pin-Priority: -1

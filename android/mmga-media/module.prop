@@ -1,0 +1,6 @@
+id=mmga_media
+name=MMGA v2 Android MediaCodec
+version=v0.1.0
+versionCode=1
+author=MakeMaliGreatAgain
+description=Publishes MediaCodec to an explicitly selected MMGA v2 Droidspaces container.

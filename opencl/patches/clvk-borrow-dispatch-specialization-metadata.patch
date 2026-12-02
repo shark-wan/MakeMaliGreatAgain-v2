@@ -1,0 +1,10 @@
+diff --git a/src/queue.cpp b/src/queue.cpp
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -760,5 +760,5 @@ cl_int cvk_command_kernel::dispatch_uniform_region_within_vklimits(
+     auto program = m_kernel->program();
+-    auto constants = program->spec_constants();
++    const auto& constants = program->spec_constants();
+     // TODO: if all kernels in the module use the same reqd_workgroup_size ,
+     // clspv will not generate specialization constants for workgroup size, but
+     // these values should be error checked.

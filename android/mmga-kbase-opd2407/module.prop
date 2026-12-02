@@ -1,0 +1,6 @@
+id=mmga_kbase_opd2407
+name=MMGA v2 OPD2407 Mali PID namespace
+version=v0.1.0
+versionCode=1
+author=MakeMaliGreatAgain
+description=Enables Mali context creation inside Droidspaces on the verified OPD2407 kernel and vendor Kbase build.

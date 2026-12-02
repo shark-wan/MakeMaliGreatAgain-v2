@@ -1,0 +1,11 @@
+d824f87f435588ff8d5c854383834215d30f53ad082c7c3505eb40c184e0e6bb  mmga-kde-clvk3-debian13-arm64.tar.zst
+82d51166c92ece18c11f565a88c06ab36c7c2534c45feac5ff2c2c5e68195060  mmga-kde-va6-debian13-arm64.tar.zst
+20a30c1716bb0473a20c9ff7c52cebfe7aa9751aad4f435394639806642878e3  debs/mmga-clvk_3.0+gitd73cb4bd452f-3_arm64.deb
+9e362337f2100c503b670ffe5f56fe5e14cdad857ab0decb35462b929f051d15  debs/mmga-mesa-wayland_26.3.0-devel+wayland1.26.0-1_arm64.deb
+198ca5a55e7bb2a0b6bc872d10b45aa19c27ae956d11d301b958f27629557364  debs/mmga-vaapi_27.0.0~devel+git07cd3a1-6_arm64.deb
+6e599767b8bae6fa858195c474c6eeab8230dd71c0a6a22dbec2586ff9362fbe  retained-debian-debs/libminizip1t64_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb
+dd40ffeeb006af3a610e015881340c704b8bb38627434a150b7d9e39e657dfbe  retained-debian-debs/libopenh264-8_2.6.0+dfsg-2_arm64.deb
+18e556968a0f4bffd321d67b01fa5e445177c0849bef96a741aa7ed3a11dcc8b  retained-debian-debs/libva-drm2_2.22.0-3_arm64.deb
+7a5e7cbaaddf1f39973c10f9daae6769b704e0d6d72fe752d64003929272cbcf  retained-debian-debs/libva2_2.22.0-3_arm64.deb
+eadc1b9341c36dbac2ad2f1ae159f55533512cec888425d53e42abacd814742b  retained-debian-debs/ocl-icd-libopencl1_2.3.3-1_arm64.deb
+e2f3b0d5cb414102acfae161d1a6c9a85138d5cfc0f8cf8e30ed171a7579dbf7  mmga-opd2407-apt-inputs.tar.zst

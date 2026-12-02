@@ -1,0 +1,206 @@
+diff --git a/common/tva_protocol.h b/common/tva_protocol.h
+index 24ecb88..3ca6b01 100644
+--- a/common/tva_protocol.h
++++ b/common/tva_protocol.h
+@@ -84,6 +84,12 @@ extern "C" {
+ #define HELLO_VERSION 3
+ #define TVA_VERSION_MIN 2
+ 
++/* v3 base handshake with this reserved codec id and zero dimensions/xfer
++ * requests [magic][known profile bits][hardware profile bits] and closes.
++ * Bits use the encoder CodecId values. Legacy daemons reject the codec id. */
++#define TVA_ENCODER_CAPS_QUERY UINT32_MAX
++#define TVA_ENCODER_CAPS_MAGIC 0x54564145u /* TVAE */
++
+ /*
+  * Codec identifiers.  This is part of the wire protocol (handshake word 3).
+  * Values may only be APPENDED, never reordered or reused.
+diff --git a/daemon/termux-va.c b/daemon/termux-va.c
+index 6bd8d2b..dc8343b 100644
+--- a/daemon/termux-va.c
++++ b/daemon/termux-va.c
+@@ -97,6 +97,10 @@
+ #include <android/api-level.h>
+ #include <media/NdkMediaCodec.h>
+ #include <media/NdkMediaFormat.h>
++#if !__has_include(<media/NdkMediaCodecStore.h>)
++#error "The encoder catalog requires Android NDK headers with API 36 CodecStore declarations"
++#endif
++#include <media/NdkMediaCodecStore.h>
+ 
+ /* MediaFormat keys are string literals in Android's MediaFormat API. Use
+  * them directly instead of importing AMEDIAFORMAT_KEY_* data symbols from
+@@ -361,6 +365,90 @@ static const char *codec_mime(int id)
+     }
+ }
+ 
++static int encoder_avc_profile(int codec_id);
++
++static int encoder_profile(int codec_id)
++{
++    /* MediaCodecInfo.CodecProfileLevel HEVC Main and VP9 Profile0. */
++    if (codec_id == CODEC_HEVC_ENC || codec_id == CODEC_VP9_ENC)
++        return 0x01;
++    return encoder_avc_profile(codec_id);
++}
++
++/* Filled once before accepting clients. */
++static uint32_t encoder_known;
++static uint32_t encoder_hardware;
++
++static media_status_t (*find_encoder)(const AMediaFormat *, const AMediaCodecInfo **);
++static AMediaCodecType (*get_encoder_type)(const AMediaCodecInfo *);
++static const char *(*get_encoder_name)(const AMediaCodecInfo *);
++
++static const char *find_hardware_encoder(const AMediaFormat *format, bool *known)
++{
++    *known = false;
++    const AMediaCodecInfo *info = NULL;
++    bool valid = true;
++    media_status_t status;
++    while ((status = find_encoder(format, &info)) == AMEDIA_OK && info) {
++        AMediaCodecType type = get_encoder_type(info);
++        if (type == AMediaCodecType_INVALID_CODEC_INFO)
++            valid = false;
++        if (type != AMediaCodecType_HARDWARE_ACCELERATED)
++            continue;
++        const char *name = get_encoder_name(info);
++        if (name && name[0]) {
++            *known = true;
++            return name;
++        }
++        valid = false;
++    }
++    *known = status == AMEDIA_ERROR_UNSUPPORTED && valid;
++    return NULL;
++}
++
++static void load_encoder_catalog(void)
++{
++    if (android_get_device_api_level() < 36)
++        return;
++
++    media_status_t (*get_types)(const AMediaCodecSupportedMediaType **, size_t *) =
++        dlsym(RTLD_DEFAULT, "AMediaCodecStore_getSupportedMediaTypes");
++    find_encoder = dlsym(RTLD_DEFAULT, "AMediaCodecStore_findNextEncoderForFormat");
++    get_encoder_type = dlsym(RTLD_DEFAULT, "AMediaCodecInfo_getMediaCodecInfoType");
++    get_encoder_name = dlsym(RTLD_DEFAULT, "AMediaCodecInfo_getCanonicalName");
++    if (!get_types || !find_encoder || !get_encoder_type || !get_encoder_name)
++        return;
++
++    const AMediaCodecSupportedMediaType *types = NULL;
++    size_t type_count = 0;
++    if (get_types(&types, &type_count) != AMEDIA_OK || !types || !type_count)
++        return;
++
++    AMediaFormat *format = AMediaFormat_new();
++    if (!format)
++        return;
++
++    for (int id = 0; id < CODEC_MAX; id++) {
++        if (!codec_is_encoder(id))
++            continue;
++
++        int profile = encoder_profile(id);
++        AMediaFormat_clear(format);
++        AMediaFormat_setString(format, TVA_MF_KEY_MIME, codec_mime(id));
++        if (profile)
++            AMediaFormat_setInt32(format, "profile", profile);
++
++        bool known;
++        const char *name = find_hardware_encoder(format, &known);
++        uint32_t bit = UINT32_C(1) << id;
++        if (known)
++            encoder_known |= bit;
++        if (name)
++            encoder_hardware |= bit;
++    }
++    AMediaFormat_delete(format);
++}
++
+ /* ------------------------------------------------------------ utilities */
+ /*
+  * H.264 NAL unit type.  The start code may be 3 bytes (00 00 01) or
+@@ -693,6 +781,15 @@ static int do_handshake(Session *s)
+     uint32_t w     = ntohl(rest[2]);
+     uint32_t h     = ntohl(rest[3]);
+     uint32_t xfer  = ntohl(rest[4]);   /* requested transport, may be downgraded */
++    if (ver == 3 && cid == TVA_ENCODER_CAPS_QUERY && !w && !h && !xfer) {
++        uint32_t reply[3] = {
++            htonl(TVA_ENCODER_CAPS_MAGIC),
++            htonl(encoder_known),
++            htonl(encoder_hardware),
++        };
++        send_all(s->fd, reply, sizeof(reply));
++        return -1;  /* Query complete. No MediaCodec session was created. */
++    }
+     uint32_t bitrate = 0;
+     uint32_t fps_num = 30, fps_den = 1;
+ 
+@@ -744,6 +841,11 @@ static int do_handshake(Session *s)
+     } else if (!mime) {
+         dlog(1, "[%d] unknown codec id: %u", s->id, cid);
+         status = 2;
++    } else if ((encoder_known & (UINT32_C(1) << cid)) &&
++               !(encoder_hardware & (UINT32_C(1) << cid))) {
++        dlog(1, "[%d] no matching hardware encoder: %s (codec id %u)",
++             s->id, mime, cid);
++        status = 2;
+     } else if (w < 96 || h < 96 || w > 8192 || h > 4320) {
+         /* hardware range 96x96 .. 8192x4320 (upstream platform facts) */
+         dlog(1, "[%d] resolution out of hardware range: %ux%u", s->id, w, h);
+@@ -2181,13 +2283,39 @@ static void *session_thread(void *arg)
+         AMediaFormat_setInt32(enc_fmt, "bitrate-mode", 2); /* CBR */
+         AMediaFormat_setInt32(enc_fmt, "max-bframes", 0);
+         AMediaFormat_setInt32(enc_fmt, "low-latency", 1);
+-        int avc_profile = encoder_avc_profile(s->codec_id);
+-        if (avc_profile) {
+-            AMediaFormat_setInt32(enc_fmt, "profile", avc_profile);
+-            dlog(1, "[%d] requested AVC MediaCodec profile=%d", s->id, avc_profile);
++        bool lookup_hardware = encoder_hardware & (UINT32_C(1) << s->codec_id);
++        int profile = lookup_hardware ? encoder_profile(s->codec_id) :
++                                        encoder_avc_profile(s->codec_id);
++        if (profile) {
++            AMediaFormat_setInt32(enc_fmt, "profile", profile);
++            dlog(1, "[%d] requested MediaCodec profile=%d", s->id, profile);
+         }
+ 
+-        s->codec = AMediaCodec_createEncoderByType(s->mime);
++        if (lookup_hardware) {
++            AMediaFormat *match = AMediaFormat_new();
++            if (!match) {
++                AMediaFormat_delete(enc_fmt);
++                goto out_fd;
++            }
++            AMediaFormat_setString(match, TVA_MF_KEY_MIME, s->mime);
++            AMediaFormat_setInt32(match, TVA_MF_KEY_WIDTH, s->w);
++            AMediaFormat_setInt32(match, TVA_MF_KEY_HEIGHT, s->h);
++            if (profile)
++                AMediaFormat_setInt32(match, "profile", profile);
++            bool known;
++            const char *name = find_hardware_encoder(match, &known);
++            AMediaFormat_delete(match);
++            if (!name) {
++                dlog(0, "[%d] hardware encoder lookup %s: %s %dx%d profile=%d",
++                     s->id, known ? "found no match" : "failed",
++                     s->mime, s->w, s->h, profile);
++                AMediaFormat_delete(enc_fmt);
++                goto out_fd;
++            }
++            s->codec = AMediaCodec_createCodecByName(name);
++        } else {
++            s->codec = AMediaCodec_createEncoderByType(s->mime);
++        }
+         if (!s->codec) {
+             dlog(0, "[%d] no available encoder: %s", s->id, s->mime);
+             AMediaFormat_delete(enc_fmt);
+@@ -2732,6 +2860,9 @@ int main(int argc, char **argv)
+         return 1;
+     }
+ 
++    load_encoder_catalog();
++    dlog(1, "encoder catalog: known=0x%x hardware=0x%x",
++         encoder_known, encoder_hardware);
+     if (listen(srv, MAX_CLIENTS) < 0) {
+         int listen_errno = errno;
+         dlog(0, "listen failed: %s", strerror(listen_errno));

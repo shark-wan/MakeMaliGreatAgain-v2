@@ -1,0 +1,8 @@
+chromium	156.0.8078.114-1~deb13u1	arm64	install ok installed
+chromium-sandbox	156.0.8078.114-1~deb13u1	arm64	install ok installed
+curl	8.14.1-2+deb13u7	arm64	install ok installed
+ffmpeg	7:7.1.5-0+deb13u1	arm64	install ok installed
+firefox-esr	153.8.0esr-1~deb13u1	arm64	install ok installed
+firefox-esr-l10n-zh-cn	153.8.0esr-1~deb13u1	all	install ok installed
+mpv	0.40.0-3+deb13u1	arm64	install ok installed
+systemsettings	4:6.3.4-2	arm64	install ok installed

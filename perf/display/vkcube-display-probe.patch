@@ -1,0 +1,211 @@
+diff --git a/cube/android/android_util.cpp b/cube/android/android_util.cpp
+index 173e8ab..d81fecb 100644
+--- a/cube/android/android_util.cpp
++++ b/cube/android/android_util.cpp
+@@ -70,12 +70,10 @@ char **get_args(struct android_app *app, const char *intent_extra_data_key, cons
+     char **vector = (char **)malloc(*count * sizeof(char *));
+     const char *appName = appTag ? appTag : (const char *)"appTag";
+
+-    vector[0] = (char *)malloc(strlen(appName) * sizeof(char));
+-    strcpy(vector[0], appName);
++    vector[0] = strdup(appName);
+
+     for (uint32_t i = 0; i < args.size(); i++) {
+-        vector[i + 1] = (char *)malloc(strlen(args[i].c_str()) * sizeof(char));
+-        strcpy(vector[i + 1], args[i].c_str());
++        vector[i + 1] = strdup(args[i].c_str());
+     }
+
+     return vector;
+diff --git a/cube/cube.c b/cube/cube.c
+index 5797ca5..02210c0 100644
+--- a/cube/cube.c
++++ b/cube/cube.c
+@@ -444,6 +444,7 @@ struct demo {
+     struct wl_pointer *pointer;
+     struct wl_keyboard *keyboard;
+     int pending_width, pending_height;
++    bool fullscreen;
+ #endif
+ #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+     IDirectFB *dfb;
+@@ -506,6 +507,12 @@ struct demo {
+     VkColorSpaceKHR color_space;
+
+     uint32_t swapchainImageCount;
++    uint32_t requested_images;
++    bool require_rgba8;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    unsigned refresh_hz;
++    bool allow_refresh_transition;
++#endif
+     VkSwapchainKHR swapchain;
+     SwapchainImageResources swapchain_resources[MAX_SWAPCHAIN_IMAGE_COUNT];
+     VkPresentModeKHR presentMode;
+@@ -1472,7 +1479,7 @@ static void demo_prepare_swapchain(struct demo *demo) {
+     // Determine the number of VkImages to use in the swap chain.
+     // Application desires to acquire 3 images at a time for triple
+     // buffering
+-    uint32_t desiredNumOfSwapchainImages = 3;
++    uint32_t desiredNumOfSwapchainImages = demo->requested_images ? demo->requested_images : 3;
+     if (desiredNumOfSwapchainImages < surfCapabilities.minImageCount) {
+         desiredNumOfSwapchainImages = surfCapabilities.minImageCount;
+     }
+@@ -1542,6 +1549,12 @@ static void demo_prepare_swapchain(struct demo *demo) {
+
+     err = vkGetSwapchainImagesKHR(demo->device, demo->swapchain, &demo->swapchainImageCount, NULL);
+     assert(!err);
++    if (demo->swapchainImageCount > MAX_SWAPCHAIN_IMAGE_COUNT) {
++        ERR_EXIT("Too many swapchain images for VkCube", "Unsupported swapchain");
++    }
++    DbgMsg("MMGA swapchain extent=%ux%u mode=%d format=%d colorspace=%d images=%u\n",
++           swapchainExtent.width, swapchainExtent.height, (int)swapchainPresentMode,
++           (int)demo->format, (int)demo->color_space, demo->swapchainImageCount);
+
+     VkImage *swapchainImages = (VkImage *)malloc(demo->swapchainImageCount * sizeof(VkImage));
+     assert(swapchainImages);
+@@ -3124,6 +3137,9 @@ static void demo_create_wayland_window(struct demo *demo) {
+     xdg_surface_add_listener(demo->xdg_surface, &xdg_surface_listener, demo);
+     xdg_toplevel_add_listener(demo->xdg_toplevel, &xdg_toplevel_listener, demo);
+     xdg_toplevel_set_title(demo->xdg_toplevel, APP_SHORT_NAME);
++    if (demo->fullscreen) {
++        xdg_toplevel_set_fullscreen(demo->xdg_toplevel, NULL);
++    }
+     if (demo->xdg_decoration_mgr) {
+         // if supported, let the compositor render titlebars for us
+         demo->toplevel_decoration =
+@@ -4679,7 +4695,21 @@ static void demo_init_vk_swapchain(struct demo *demo) {
+     VkSurfaceFormatKHR *surfFormats = (VkSurfaceFormatKHR *)malloc(formatCount * sizeof(VkSurfaceFormatKHR));
+     err = vkGetPhysicalDeviceSurfaceFormatsKHR(demo->gpu, demo->surface, &formatCount, surfFormats);
+     assert(!err);
+-    VkSurfaceFormatKHR surfaceFormat = pick_surface_format(surfFormats, formatCount);
++    VkSurfaceFormatKHR surfaceFormat;
++    if (demo->require_rgba8) {
++        uint32_t format_index = 0;
++        while (format_index < formatCount &&
++               (surfFormats[format_index].format != VK_FORMAT_R8G8B8A8_UNORM ||
++                surfFormats[format_index].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)) {
++            ++format_index;
++        }
++        if (format_index == formatCount) {
++            ERR_EXIT("RGBA8 UNORM with sRGB nonlinear colorspace is not available", "Unsupported surface format");
++        }
++        surfaceFormat = surfFormats[format_index];
++    } else {
++        surfaceFormat = pick_surface_format(surfFormats, formatCount);
++    }
+     demo->format = surfaceFormat.format;
+     demo->color_space = surfaceFormat.colorSpace;
+     free(surfFormats);
+@@ -4707,6 +4737,38 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
+     demo->height = 500;
+
+     for (int i = 1; i < argc; i++) {
++        if (strcmp(argv[i], "--rgba8") == 0) {
++            demo->require_rgba8 = true;
++            continue;
++        }
++        if (strcmp(argv[i], "--min-images") == 0) {
++            if (i + 1 == argc || sscanf(argv[i + 1], "%u", &demo->requested_images) != 1 ||
++                demo->requested_images == 0 || demo->requested_images > MAX_SWAPCHAIN_IMAGE_COUNT) {
++                ERR_EXIT("Invalid --min-images", "User Error");
++            }
++            ++i;
++            continue;
++        }
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++        if (strcmp(argv[i], "--allow-refresh-transition") == 0) {
++            demo->allow_refresh_transition = true;
++            continue;
++        }
++        if (strcmp(argv[i], "--refresh-hz") == 0) {
++            if (i + 1 == argc || sscanf(argv[i + 1], "%u", &demo->refresh_hz) != 1 ||
++                demo->refresh_hz == 0 || demo->refresh_hz > 240) {
++                ERR_EXIT("Invalid --refresh-hz", "User Error");
++            }
++            ++i;
++            continue;
++        }
++#endif
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++        if (strcmp(argv[i], "--fullscreen") == 0) {
++            demo->fullscreen = true;
++            continue;
++        }
++#endif
+         if (strcmp(argv[i], "--use_staging") == 0) {
+             demo->use_staging_buffer = true;
+             continue;
+@@ -4862,7 +4924,14 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
+             "\t[--incremental_present] [--display_timing]\n"
+             "\t[--gpu_number <index of physical device>]\n"
+             "\t[--present_mode <present mode enum>]\n"
++            "\t[--rgba8] [--min-images <count>]\n"
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++            "\t[--refresh-hz <rate> [--allow-refresh-transition]]\n"
++#endif
+             "\t[--width <width>] [--height <height>]\n"
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++            "\t[--fullscreen]\n"
++#endif
+             "\t[--force_errors]\n"
+             "\t[--wsi <%s>]\n"
+             "\t<present_mode_enum>\n"
+@@ -5013,6 +5082,7 @@ static void demo_main(struct demo *demo, void *caMetalLayer, int argc, const cha
+ #endif
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+ #include <android/log.h>
++#include <android/native_window.h>
+ #include <android_native_app_glue.h>
+ #include "android_util.h"
+
+@@ -5021,6 +5091,17 @@ struct demo demo;
+
+ static int32_t processInput(struct android_app *app, AInputEvent *event) { return 0; }
+
++static void request_native_refresh(struct demo *demo, ANativeWindow *window) {
++    if (demo->refresh_hz == 0) return;
++
++    const int8_t strategy = demo->allow_refresh_transition ? ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS
++                                                          : ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS;
++    const int32_t result = ANativeWindow_setFrameRateWithChangeStrategy(
++        window, (float)demo->refresh_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT, strategy);
++    DbgMsg("MMGA refresh hint hz=%u strategy=%s result=%d\n", demo->refresh_hz,
++           demo->allow_refresh_transition ? "allow-transition" : "seamless", result);
++}
++
+ static void processCommand(struct android_app *app, int32_t cmd) {
+     switch (cmd) {
+         case APP_CMD_INIT_WINDOW: {
+@@ -5054,8 +5135,10 @@ static void processCommand(struct android_app *app, int32_t cmd) {
+
+                 // Free the argv malloc'd by get_args
+                 for (int i = 0; i < argc; i++) free(argv[i]);
++                free(argv);
+
+                 demo.window = (void *)app->window;
++                request_native_refresh(&demo, app->window);
+                 demo_create_surface(&demo);
+                 demo_select_physical_device(&demo);
+                 demo_init_vk_swapchain(&demo);
+@@ -5089,12 +5172,18 @@ void android_main(struct android_app *app) {
+             }
+
+             if (app->destroyRequested != 0) {
+-                demo_cleanup(&demo);
++                if (demo.initialized) {
++                    demo_cleanup(&demo);
++                }
+                 return;
+             }
+         }
+-        if (demo.initialized && demo.swapchain_ready && active) {
++        if (demo.initialized && demo.swapchain_ready && active && demo.curFrame < demo.frameCount) {
+             demo_run(&demo);
++            if (demo.curFrame == demo.frameCount) {
++                active = false;
++                ANativeActivity_finish(app->activity);
++            }
+         }
+     }
+ }

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+config=/run/droidspaces/container.config
+if [ -r "$config" ] && grep -qxE 'net_mode=(host|none)' "$config"; then
+    ln -sfn /dev/null "$1/systemd-networkd.socket"
+fi

@@ -1,0 +1,3 @@
+# mmga-driver-targets-v1
+# mesa_commit	gpu_product	gpu_arch	kbase_api	kbase_uapi	page_size	observed_test
+9bf1c21d848cc6995240682977302735878c900c	0xB8A3	11	csf	1.21	4096	opd2407-debian13-compute

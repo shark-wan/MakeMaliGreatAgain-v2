@@ -1,0 +1,16 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Anland 5.24: Use one producer buffer above the Android minimum
+
+Reduce SurfaceFlinger queue backlog while keeping the upstream APK, JNI
+signatures, and fence handoff. Apply after 0001-consumer-select-pixel-dmabuf.patch.
+
+--- a/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
++++ b/consumers/anland_v5/android_consumer/app/src/main/jni/native_consumer.c
+@@ -1041,5 +1041,5 @@ static int do_connect(struct consumer_state *s)
+     int min_undequeued = 0;
+     api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued);
+-    int total = min_undequeued + 2;
++    int total = min_undequeued + 1;
+     if (total > MAX_COLLECT_BUFS)
+         total = MAX_COLLECT_BUFS;

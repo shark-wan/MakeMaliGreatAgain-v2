@@ -1,0 +1,131 @@
+#!/usr/bin/python3
+import json
+import os
+import socket
+import subprocess
+import sys
+
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
+from PyQt5.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel,
+                             QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
+
+SOCKET = "/run/mmga-usb-manager.sock"
+ZH = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or
+      os.environ.get("LANG", "")).startswith("zh")
+
+
+def label(en, zh):
+    return zh if ZH else en
+
+
+def request(command):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(50)
+        connection.connect(SOCKET)
+        connection.sendall(f"{command}\n".encode())
+        with connection.makefile(encoding="utf-8") as reply:
+            data = json.load(reply)
+    if "error" in data:
+        raise RuntimeError(data["error"])
+    return data["result"]
+
+
+class Signals(QObject):
+    complete = pyqtSignal(object, str)
+
+
+class Work(QRunnable):
+    def __init__(self, command):
+        super().__init__()
+        self.command = command
+        self.signals = Signals()
+
+    def run(self):
+        try:
+            result = request(self.command)
+            devices = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10)
+            output = devices.stdout.strip() or devices.stderr.strip()
+            if self.command == "adb":
+                adb = subprocess.run(["adb", "-P", "15037", "devices", "-l"],
+                                     capture_output=True, text=True, timeout=10)
+                heading = label("ADB USB nodes available", "可用的 ADB USB 节点")
+                output += f"\n\n{heading}: {result}\n{adb.stdout}{adb.stderr}"
+                result = request("list")
+            self.signals.complete.emit(result, output)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            self.signals.complete.emit(None, str(error))
+
+
+class Manager(QWidget):
+    def __init__(self, connect=True):
+        super().__init__()
+        self.setWindowTitle(label("USB Manager", "USB 管理器"))
+        self.resize(600, 370)
+        self.devices = QComboBox()
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.status = QLabel(label("USB storage and Android devices", "USB 存储与 Android 设备"))
+        self.controls = QHBoxLayout()
+        self.buttons = []
+        self.add_button(label("Refresh", "刷新"), lambda: self.run_command("list"))
+        self.add_button(label("Mount", "挂载"), lambda: self.storage("mount"))
+        self.add_button(label("Open", "打开"), self.open_storage)
+        self.add_button(label("Unmount", "卸载"), lambda: self.storage("unmount"))
+        self.add_button(label("ADB devices", "ADB 设备"), lambda: self.run_command("adb"))
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.status)
+        layout.addWidget(self.devices)
+        layout.addLayout(self.controls)
+        layout.addWidget(self.output)
+        if connect:
+            self.run_command("list")
+
+    def add_button(self, name, action):
+        button = QPushButton(name)
+        button.clicked.connect(action)
+        self.controls.addWidget(button)
+        self.buttons.append(button)
+
+    def run_command(self, command):
+        for button in self.buttons:
+            button.setEnabled(False)
+        self.work = Work(command)
+        self.work.signals.complete.connect(self.show_result)
+        QThreadPool.globalInstance().start(self.work)
+
+    def show_result(self, devices, output):
+        self.output.setPlainText(output)
+        if devices is not None:
+            selected = self.devices.currentData()
+            self.devices.clear()
+            for drive in devices:
+                state = label("mounted", "已挂载") if drive["mounted"] else label("unmounted", "未挂载")
+                self.devices.addItem(f"{drive['name']} ({state})", drive)
+                if selected and selected["name"] == drive["name"]:
+                    self.devices.setCurrentIndex(self.devices.count() - 1)
+        for button in self.buttons:
+            button.setEnabled(True)
+
+    def storage(self, action):
+        drive = self.devices.currentData()
+        if drive:
+            self.run_command(f"{action} {drive['name']}")
+
+    def open_storage(self):
+        drive = self.devices.currentData()
+        if drive and drive["mounted"]:
+            subprocess.Popen(["xdg-open", f"/mnt/mmga-usb/{drive['name']}"])
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    if sys.argv[1:] == ["--self-test"]:
+        manager = Manager(connect=False)
+        manager.show_result([{"name": "sda1", "mounted": True}], "USB Manager")
+        manager.show()
+        app.processEvents()
+        assert manager.devices.currentData()["name"] == "sda1"
+    else:
+        manager = Manager()
+        manager.show()
+        sys.exit(app.exec())

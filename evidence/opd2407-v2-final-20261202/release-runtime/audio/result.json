@@ -1,0 +1,27 @@
+{
+  "result": "pass",
+  "expected_hz": [
+    697,
+    1209,
+    941,
+    697
+  ],
+  "markers": [
+    {
+      "hz": 697,
+      "capture_seconds": 3.4
+    },
+    {
+      "hz": 1209,
+      "capture_seconds": 4.1
+    },
+    {
+      "hz": 941,
+      "capture_seconds": 4.8
+    },
+    {
+      "hz": 697,
+      "capture_seconds": 5.5
+    }
+  ]
+}

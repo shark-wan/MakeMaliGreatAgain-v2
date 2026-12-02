@@ -1,0 +1,16 @@
+The Mesa build uses C11, which requires a statement after a label. Add
+a null statement before the timestamp declaration to preserve both entries
+to the common wait path on C11 toolchains.
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -926,7 +926,7 @@
+       }
+ 
+    kbase_wait_continue:
+-
++      ;
+       int64_t now = os_time_get_nano();
+ 
+       /* Re-kick periodically: a kick can race with an in-flight group

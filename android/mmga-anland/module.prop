@@ -1,0 +1,6 @@
+id=mmga_anland_consumer
+name=MMGA Anland 5.24 DMA-BUF
+version=0.2.0
+versionCode=200
+author=MakeMaliGreatAgain
+description=Loads the matching Anland 5.24 DMA-BUF JNI through a read-only Android mount.

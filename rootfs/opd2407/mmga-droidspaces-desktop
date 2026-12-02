@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+export ANLAND_SOCKET=/run/display.sock
+export ANLAND_DRM_DEVICE=/dev/dri/card0
+runtime=/run/mmga-droidspaces-desktop
+export MMGA_RUNTIME_DIR="$runtime/wayland"
+
+if [ ! -S "$ANLAND_SOCKET" ]; then
+    echo 'MMGA requires Anland Display in Droidspaces.' >&2
+    exit 1
+fi
+if [ "${MMGA_DESKTOP_RENDERER:-panvk}" != software ] && [ ! -c /dev/mali0 ]; then
+    echo 'MMGA requires Mali hardware access in Droidspaces for PanVK.' >&2
+    exit 1
+fi
+
+install -d -m 0700 -o mmga -g mmga "$MMGA_RUNTIME_DIR"
+as_desktop_user() {
+    setpriv --reuid=mmga --regid=mmga --init-groups --no-new-privs -- "$@"
+}
+
+# Firefox can fall back to V4L2. The native MediaTek decoder panicked when
+# queried from the guest. Mask its device numbers in this desktop namespace
+# while keeping MediaCodec on the host and leaving other V4L2 devices usable.
+for decoder in /sys/bus/platform/drivers/mtk-vcodec-dec/*/video4linux/video*/dev; do
+    [ -r "$decoder" ] || continue
+    IFS=: read -r major minor < "$decoder"
+    case "$major:$minor" in
+        81:[0-9]|81:[0-9][0-9]|81:[0-9][0-9][0-9]) ;;
+        *) echo "Unexpected MediaTek V4L2 decoder device: $major:$minor" >&2; exit 1 ;;
+    esac
+    device=$(printf '51:%x' "$minor")
+    for node in /dev/video*; do
+        [ -c "$node" ] && [ "$(stat -Lc '%t:%T' -- "$node")" = "$device" ] || continue
+        if [ "$(readlink /proc/self/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ]; then
+            echo 'MMGA requires private desktop mounts to mask the V4L2 decoder.' >&2
+            exit 1
+        fi
+        [ -e "$runtime/inaccessible-video" ] ||
+            install -m 000 /dev/null "$runtime/inaccessible-video"
+        mount --bind "$runtime/inaccessible-video" "$node"
+        test ! -c "$node"
+        echo "Masked the Android V4L2 decoder at $node inside the desktop."
+    done
+done
+
+# A Full container can have a systemd devtmpfs node owned by root.
+# Publish a private alias for MediaTek DRM in this service's mount namespace.
+if ! as_desktop_user /bin/sh -c 'test -r "$ANLAND_DRM_DEVICE" && test -w "$ANLAND_DRM_DEVICE"'; then
+    driver=$(readlink /sys/class/drm/card0/device/driver)
+    [ "${driver##*/}" = mediatek-drm ]
+    read -r device < /sys/class/drm/card0/dev
+    case "$device" in
+        226:[0-9]|226:[0-9][0-9]|226:[0-9][0-9][0-9]) ;;
+        *) echo "Unexpected MediaTek DRM device: $device" >&2; exit 1 ;;
+    esac
+    install -d -m 0755 "$runtime/drm"
+    mount -t tmpfs -o nosuid,noexec,mode=0755,size=64k tmpfs "$runtime/drm"
+    mknod -m 0660 "$runtime/drm/card0" c 226 "${device#*:}"
+    chown root:mmga "$runtime/drm/card0"
+    export ANLAND_DRM_DEVICE="$runtime/drm/card0"
+fi
+
+cd /home/mmga
+exec setpriv --reuid=mmga --regid=mmga --init-groups --no-new-privs -- \
+    /usr/local/libexec/mmga-start-anland-plasma

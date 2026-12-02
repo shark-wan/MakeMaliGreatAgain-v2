@@ -1,0 +1,106 @@
+diff --git a/libavcodec/av1dec.c b/libavcodec/av1dec.c
+index b5f0ca4..5697098 100644
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -41,6 +41,9 @@
+ #include "profiles.h"
+ #include "progressframe.h"
+ #include "refstruct.h"
++#if CONFIG_AV1_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ 
+ /**< same with Div_Lut defined in spec 7.11.3.7 */
+ static const uint16_t div_lut[AV1_DIV_LUT_NUM] = {
+@@ -1508,6 +1511,13 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+             if (ret == AVERROR_EOF && avctx->pix_fmt == AV_PIX_FMT_VAAPI)
+                 av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " input_eof=av1\n",
+                        av_gettime_relative());
++#if CONFIG_AV1_VAAPI_HWACCEL
++            if (ret == AVERROR_EOF) {
++                int eos = ff_vaapi_decode_explicit_eos(avctx);
++                if (eos < 0)
++                    return eos;
++            }
++#endif
+             if (ret < 0)
+                 return ret;
+ 
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index ee173bc..ce01431 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -56,6 +56,9 @@
+ #include "refstruct.h"
+ #include "thread.h"
+ #include "threadprogress.h"
++#if CONFIG_HEVC_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ 
+ static const uint8_t hevc_pel_weight[65] = { [2] = 0, [4] = 1, [6] = 2, [8] = 3, [12] = 4, [16] = 5, [24] = 6, [32] = 7, [48] = 8, [64] = 9 };
+ 
+@@ -3758,6 +3761,11 @@ static int hevc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         if (avctx->pix_fmt == AV_PIX_FMT_VAAPI)
+             av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " input_eof=hevc\n",
+                    av_gettime_relative());
++#if CONFIG_HEVC_VAAPI_HWACCEL
++        ret = ff_vaapi_decode_explicit_eos(avctx);
++        if (ret < 0)
++            return ret;
++#endif
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+                                     s->layers_active_output, 0, 0, 0);
+         if (ret < 0)
+diff --git a/libavcodec/vaapi_decode.c b/libavcodec/vaapi_decode.c
+index fb54b2e..12c0340 100644
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -31,6 +31,35 @@
+ #include "vaapi_decode.h"
+ #include "vaapi_hevc.h"
+ 
++int ff_vaapi_decode_explicit_eos(AVCodecContext *avctx)
++{
++    const char *enabled = getenv("MMGA_VA_EXPLICIT_EOS");
++    if (!enabled || strcmp(enabled, "1") || avctx->pix_fmt != AV_PIX_FMT_VAAPI)
++        return 0;
++    if (avctx->thread_count != 1 || (avctx->active_thread_type & FF_THREAD_FRAME)) {
++        av_log(avctx, AV_LOG_ERROR, "MMGA explicit EOS requires one decode thread\n");
++        return AVERROR(EINVAL);
++    }
++
++    const VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
++    if (!ctx || !ctx->hwctx || ctx->va_context == VA_INVALID_ID)
++        return AVERROR(EINVAL);
++    typedef VAStatus (*EndOfStream)(VADisplay, VAContextID);
++    EndOfStream eos = (EndOfStream)vaGetLibFunc(ctx->hwctx->display,
++                                              "mmgaVaDecodeEndOfStreamV1");
++    if (!eos) {
++        av_log(avctx, AV_LOG_ERROR, "MMGA private VA EOS entry is unavailable\n");
++        return AVERROR(ENOSYS);
++    }
++
++    av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " explicit_eos_begin context=%u\n",
++           av_gettime_relative(), ctx->va_context);
++    VAStatus status = eos(ctx->hwctx->display, ctx->va_context);
++    av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " explicit_eos_end context=%u status=%d\n",
++           av_gettime_relative(), ctx->va_context, status);
++    return status == VA_STATUS_SUCCESS ? 0 : AVERROR_EXTERNAL;
++}
++
+ 
+ int ff_vaapi_decode_make_param_buffer(AVCodecContext *avctx,
+                                       VAAPIDecodePicture *pic,
+diff --git a/libavcodec/vaapi_decode.h b/libavcodec/vaapi_decode.h
+index 702171e..3446e5a 100644
+--- a/libavcodec/vaapi_decode.h
++++ b/libavcodec/vaapi_decode.h
+@@ -85,6 +85,7 @@ int ff_vaapi_decode_cancel(AVCodecContext *avctx,
+ 
+ int ff_vaapi_decode_init(AVCodecContext *avctx);
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx);
++int ff_vaapi_decode_explicit_eos(AVCodecContext *avctx);
+ 
+ int ff_vaapi_common_frame_params(AVCodecContext *avctx,
+                                  AVBufferRef *hw_frames_ctx);

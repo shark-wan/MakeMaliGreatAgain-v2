@@ -1,0 +1,282 @@
+diff --git a/libavcodec/av1dec.c b/libavcodec/av1dec.c
+index be59548..20400c0 100644
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -34,6 +34,9 @@
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_AV1_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ #include "internal.h"
+ #include "itut35.h"
+ #include "hwconfig.h"
+@@ -1513,6 +1516,13 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     do {
+         if (!s->current_obu.nb_units) {
+             ret = ff_decode_get_packet(avctx, s->pkt);
++#if CONFIG_AV1_VAAPI_HWACCEL
++            if (ret == AVERROR_EOF) {
++                int eos = ff_vaapi_decode_explicit_eos(avctx);
++                if (eos < 0)
++                    return eos;
++            }
++#endif
+             if (ret < 0)
+                 return ret;
+ 
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 8a845f5..04c4587 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -49,6 +49,9 @@
+ #include "parse.h"
+ #include "hevcdec.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_HEVC_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ #include "hwconfig.h"
+ #include "internal.h"
+ #include "profiles.h"
+@@ -3845,6 +3848,11 @@ static int hevc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     av_packet_unref(avpkt);
+     ret = ff_decode_get_packet(avctx, avpkt);
+     if (ret == AVERROR_EOF) {
++#if CONFIG_HEVC_VAAPI_HWACCEL
++        ret = ff_vaapi_decode_explicit_eos(avctx);
++        if (ret < 0)
++            return ret;
++#endif
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+                                     s->layers_active_output, 0, 0, 0);
+         if (ret < 0)
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+index abf0d5a..c9146d6 100644
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -24,12 +24,18 @@
+ 
+ #include <stdatomic.h>
+ 
++#include "config_components.h"
++
+ #include "avcodec.h"
+ #include "avcodec_internal.h"
+ #include "codec_desc.h"
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_HEVC_VAAPI_HWACCEL
++#include "hwaccels.h"
++#include "vaapi_decode.h"
++#endif
+ #include "hwconfig.h"
+ #include "internal.h"
+ #include "packet_internal.h"
+@@ -977,6 +983,12 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
+     if (!fctx) return;
+ 
+     park_frame_worker_threads(fctx, avctx->thread_count);
++#if CONFIG_HEVC_VAAPI_HWACCEL
++    /* The parked workers released the shared, thread-unsafe VA context. */
++    if (fctx->prev_thread && fctx->stash_hwaccel == &ff_hevc_vaapi_hwaccel.p)
++        ff_vaapi_decode_flush_terminal_context(fctx->prev_thread->avctx,
++                                               fctx->stash_hwaccel_priv);
++#endif
+     if (fctx->prev_thread) {
+         if (fctx->prev_thread != &fctx->threads[0])
+             update_context_from_thread(fctx->threads[0].avctx, fctx->prev_thread->avctx, 0);
+diff --git a/libavcodec/vaapi_av1.c b/libavcodec/vaapi_av1.c
+index b8f5472..81a68c8 100644
+--- a/libavcodec/vaapi_av1.c
++++ b/libavcodec/vaapi_av1.c
+@@ -443,6 +443,20 @@ fail:
+     return err;
+ }
+ 
++static void vaapi_av1_flush_terminal(AVCodecContext *avctx)
++{
++    VAAPIAV1DecContext *ctx = avctx->internal->hwaccel_priv_data;
++    if (!ctx->base.explicit_eos_sent)
++        return;
++
++    av_frame_unref(ctx->tmp_frame);
++    for (int i = 0; i < FF_ARRAY_ELEMS(ctx->ref_tab); i++) {
++        av_frame_unref(ctx->ref_tab[i].frame);
++        ctx->ref_tab[i].valid = 0;
++    }
++    ff_vaapi_decode_flush_terminal(avctx);
++}
++
+ const FFHWAccel ff_av1_vaapi_hwaccel = {
+     .p.name               = "av1_vaapi",
+     .p.type               = AVMEDIA_TYPE_VIDEO,
+@@ -454,6 +468,7 @@ const FFHWAccel ff_av1_vaapi_hwaccel = {
+     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+     .init                 = vaapi_av1_decode_init,
+     .uninit               = vaapi_av1_decode_uninit,
++    .flush                = vaapi_av1_flush_terminal,
+     .frame_params         = ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIAV1DecContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
+diff --git a/libavcodec/vaapi_decode.c b/libavcodec/vaapi_decode.c
+index 4ac2df5..9a5a846 100644
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -16,12 +16,16 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "config_components.h"
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
+ 
+ #include "avcodec.h"
+ #include "codec_desc.h"
+@@ -30,6 +34,37 @@
+ #include "vaapi_decode.h"
+ #include "vaapi_hevc.h"
+ 
++int ff_vaapi_decode_explicit_eos(AVCodecContext *avctx)
++{
++    const char *enabled = getenv("MMGA_VA_EXPLICIT_EOS");
++    if (!enabled || strcmp(enabled, "1") || avctx->pix_fmt != AV_PIX_FMT_VAAPI ||
++        !avctx->hwaccel)
++        return 0;
++
++    VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
++    if (!ctx || !ctx->hwctx || ctx->va_context == VA_INVALID_ID || ctx->explicit_eos_sent)
++        return 0;
++
++    typedef VAStatus (*EndOfStream)(VADisplay, VAContextID);
++    EndOfStream eos = (EndOfStream)vaGetLibFunc(ctx->hwctx->display,
++                                              "mmgaVaDecodeEndOfStreamV1");
++    if (!eos)
++        return 0;
++
++    VAStatus status = eos(ctx->hwctx->display, ctx->va_context);
++    if (status == VA_STATUS_ERROR_UNIMPLEMENTED)
++        return 0;
++    if (status != VA_STATUS_SUCCESS) {
++        av_log(avctx, AV_LOG_ERROR, "MMGA VA EOS failed: %s.\n", vaErrorStr(status));
++        return AVERROR_EXTERNAL;
++    }
++
++    ctx->explicit_eos_sent = 1;
++    av_log(avctx, AV_LOG_INFO, "mmga t=%" PRId64 " explicit_eos context=%u\n",
++           av_gettime_relative(), ctx->va_context);
++    return 0;
++}
++
+ 
+ int ff_vaapi_decode_make_param_buffer(AVCodecContext *avctx,
+                                       VAAPIDecodePicture *pic,
+@@ -689,6 +724,50 @@ int ff_vaapi_common_frame_params(AVCodecContext *avctx,
+     return 0;
+ }
+ 
++static VAStatus vaapi_decode_create_context(const AVCodecContext *avctx,
++                                            const VAAPIDecodeContext *ctx,
++                                            VAContextID *context)
++{
++    return vaCreateContext(ctx->hwctx->display, ctx->va_config,
++                           avctx->coded_width, avctx->coded_height,
++                           VA_PROGRESSIVE, ctx->hwfc->surface_ids,
++                           ctx->hwfc->nb_surfaces, context);
++}
++
++void ff_vaapi_decode_flush_terminal_context(AVCodecContext *avctx,
++                                            VAAPIDecodeContext *ctx)
++{
++    if (!ctx || !ctx->explicit_eos_sent)
++        return;
++
++    VAContextID previous = ctx->va_context;
++    VAContextID replacement = VA_INVALID_ID;
++    VAStatus status = vaapi_decode_create_context(avctx, ctx, &replacement);
++    if (status != VA_STATUS_SUCCESS) {
++        av_log(avctx, AV_LOG_ERROR, "MMGA terminal VA context replacement failed: %s.\n",
++               vaErrorStr(status));
++        return;
++    }
++
++    status = vaDestroyContext(ctx->hwctx->display, previous);
++    if (status != VA_STATUS_SUCCESS) {
++        vaDestroyContext(ctx->hwctx->display, replacement);
++        av_log(avctx, AV_LOG_ERROR, "MMGA terminal VA context teardown failed: %s.\n",
++               vaErrorStr(status));
++        return;
++    }
++    ctx->va_context = replacement;
++    ctx->explicit_eos_sent = 0;
++    av_log(avctx, AV_LOG_INFO,
++           "mmga t=%" PRId64 " reset_terminal_context old=%u new=%u\n",
++           av_gettime_relative(), previous, replacement);
++}
++
++void ff_vaapi_decode_flush_terminal(AVCodecContext *avctx)
++{
++    ff_vaapi_decode_flush_terminal_context(avctx, avctx->internal->hwaccel_priv_data);
++}
++
+ int ff_vaapi_decode_init(AVCodecContext *avctx)
+ {
+     VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
+@@ -712,12 +791,7 @@ int ff_vaapi_decode_init(AVCodecContext *avctx)
+     if (err)
+         goto fail;
+ 
+-    vas = vaCreateContext(ctx->hwctx->display, ctx->va_config,
+-                          avctx->coded_width, avctx->coded_height,
+-                          VA_PROGRESSIVE,
+-                          ctx->hwfc->surface_ids,
+-                          ctx->hwfc->nb_surfaces,
+-                          &ctx->va_context);
++    vas = vaapi_decode_create_context(avctx, ctx, &ctx->va_context);
+     if (vas != VA_STATUS_SUCCESS) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to create decode "
+                "context: %d (%s).\n", vas, vaErrorStr(vas));
+diff --git a/libavcodec/vaapi_decode.h b/libavcodec/vaapi_decode.h
+index 7813473..538bfad 100644
+--- a/libavcodec/vaapi_decode.h
++++ b/libavcodec/vaapi_decode.h
+@@ -47,6 +47,7 @@ typedef struct VAAPIDecodePicture {
+ typedef struct VAAPIDecodeContext {
+     VAConfigID            va_config;
+     VAContextID           va_context;
++    int                   explicit_eos_sent;
+ 
+     AVHWDeviceContext    *device;
+     AVVAAPIDeviceContext *hwctx;
+@@ -82,6 +83,10 @@ int ff_vaapi_decode_cancel(AVCodecContext *avctx,
+ 
+ int ff_vaapi_decode_init(AVCodecContext *avctx);
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx);
++int ff_vaapi_decode_explicit_eos(AVCodecContext *avctx);
++void ff_vaapi_decode_flush_terminal(AVCodecContext *avctx);
++void ff_vaapi_decode_flush_terminal_context(AVCodecContext *avctx,
++                                            VAAPIDecodeContext *ctx);
+ 
+ int ff_vaapi_common_frame_params(AVCodecContext *avctx,
+                                  AVBufferRef *hw_frames_ctx);
+diff --git a/libavcodec/vaapi_hevc.c b/libavcodec/vaapi_hevc.c
+index 878f796..94e5dba 100644
+--- a/libavcodec/vaapi_hevc.c
++++ b/libavcodec/vaapi_hevc.c
+@@ -667,6 +667,7 @@ const FFHWAccel ff_hevc_vaapi_hwaccel = {
+     .frame_priv_data_size = sizeof(VAAPIDecodePictureHEVC),
+     .init                 = ff_vaapi_decode_init,
+     .uninit               = ff_vaapi_decode_uninit,
++    .flush                = ff_vaapi_decode_flush_terminal,
+     .frame_params         = ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIDecodeContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
