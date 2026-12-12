@@ -4,6 +4,7 @@
 import argparse
 import bisect
 import csv
+from operator import itemgetter
 from pathlib import Path
 import runpy
 import subprocess
@@ -59,11 +60,19 @@ def finish_frame(candidate, candidates_by_acquire, ring):
     return (number, queue, acquire, latch, present, "trace+ring" if traced_present else "ring")
 
 
+def queues_between(ordered, start, stop):
+    """Select queues in [start, stop) without scanning the trace for each tap."""
+    key = itemgetter(0)
+    left = bisect.bisect_left(ordered, start, key=key)
+    right = bisect.bisect_left(ordered, stop, lo=left, key=key)
+    return [(identity, stages) for _, identity, stages in ordered[left:right]]
+
+
 def unique_ack_frame(commit, ack, ordered, by_acquire, ring):
-    candidates = [(identity, stages) for queue, identity, stages in ordered if commit <= queue <= ack]
+    candidates = queues_between(ordered, commit, ack + 1)
     if len(candidates) != 1:
         raise ValueError(f"{len(candidates)} SurfaceFlinger queues between commit and acknowledgement")
-    if not all(stage in candidates[0][1] for stage in FRAME_TRACE["STAGES"]):
+    if not {"AcquireFenceSignaled", *FRAME_TRACE["PRESENT_STAGES"]} <= candidates[0][1].keys():
         raise ValueError("SurfaceFlinger trace lacks a frame stage")
     return finish_frame(candidates[0], by_acquire, ring)
 
@@ -73,11 +82,10 @@ def analyze(processor, arm, path, allow_prior_producer_loss=False, unique_ack=Fa
         discarded = []
     layer = (path / "layer.txt").read_text().strip()
     frames = FRAME_TRACE["read_trace"](processor, path / "trace.pftrace", layer)
-    ordered = sorted(
-        (stages["Queue"], identity, stages)
-        for identity, stages in frames.items()
-        if "Queue" in stages
-    )
+    ordered = []
+    if arm == "native" or unique_ack:
+        ordered = sorted((stages["Queue"], identity, stages)
+                         for identity, stages in frames.items() if "Queue" in stages)
     by_acquire = defaultdict(list)
     for identity, stages in frames.items():
         if "AcquireFenceSignaled" in stages:
@@ -128,8 +136,7 @@ def analyze(processor, arm, path, allow_prior_producer_loss=False, unique_ack=Fa
         if arm == "native":
             if event_ms != down_ms:
                 raise ValueError(f"tap {tap}: Android did not deliver the injected event time")
-            candidates = [(identity, stages) for queue, identity, stages in ordered
-                          if commit <= queue < inject + WINDOW_NS]
+            candidates = queues_between(ordered, commit, inject + WINDOW_NS)
         elif unique_ack:
             ack = acknowledgements.get(tap)
             try:
