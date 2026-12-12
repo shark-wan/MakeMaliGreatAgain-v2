@@ -53,16 +53,9 @@ static int ab24_release_fd = -1;
 #include "mapper-metadata.h"
 #endif
 
-#define MAX_UNITS 16
-#define MAX_CSD (256u * 1024u)
-#define INPUT_TIMEOUT_US 100000
-#define OUTPUT_TIMEOUT_US 200000
-#define ACQUIRE_TIMEOUT_US 2000000
+#include "../probe/avc_input.h"
 
-struct nalu {
-    uint8_t *data;
-    size_t len;
-};
+#define ACQUIRE_TIMEOUT_US 2000000
 
 enum fence_state {
     FENCE_ABSENT = -1,
@@ -92,112 +85,6 @@ struct result {
     int mapper_metadata_frames;
 #endif
 };
-
-static int64_t now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
-
-static uint8_t *read_file(const char *path, size_t *size_out)
-{
-    struct stat st;
-    if (stat(path, &st) != 0 || st.st_size <= 0) {
-        fprintf(stderr, "read_file: stat %s: %s\n", path, strerror(errno));
-        return NULL;
-    }
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "read_file: open %s: %s\n", path, strerror(errno));
-        return NULL;
-    }
-    size_t size = (size_t)st.st_size;
-    uint8_t *data = malloc(size);
-    if (!data || fread(data, 1, size, f) != size) {
-        fprintf(stderr, "read_file: read %s failed\n", path);
-        free(data);
-        fclose(f);
-        return NULL;
-    }
-    fclose(f);
-    *size_out = size;
-    return data;
-}
-
-static size_t find_start_code(const uint8_t *p, size_t len, size_t from)
-{
-    for (size_t i = from; i + 2 < len; i++)
-        if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1)
-            return i;
-    return len;
-}
-
-static size_t start_code_len(const uint8_t *p, size_t len)
-{
-    if (len >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1)
-        return 4;
-    if (len >= 3 && p[0] == 0 && p[1] == 0 && p[2] == 1)
-        return 3;
-    return 0;
-}
-
-static int split_annexb(uint8_t *file, size_t file_len, struct nalu *units,
-                        int max_units, int *nalu_count)
-{
-    size_t pos = find_start_code(file, file_len, 0);
-    int count = 0;
-    while (pos < file_len && count < max_units) {
-        size_t next = find_start_code(file, file_len, pos + 3);
-        size_t end = next;
-        while (end > pos + 3 && file[end - 1] == 0)
-            end--;
-        units[count].data = file + pos;
-        units[count].len = end - pos;
-        count++;
-        pos = next;
-    }
-    *nalu_count = count;
-    return count > 0 ? 0 : -1;
-}
-
-static int submit_one(AMediaCodec *codec, const uint8_t *data, size_t len,
-                      int64_t pts_us, uint32_t flags, int unit_no)
-{
-    int64_t deadline = now_us() + 2000000;
-    ssize_t idx = AMEDIACODEC_INFO_TRY_AGAIN_LATER;
-    while (now_us() < deadline) {
-        idx = AMediaCodec_dequeueInputBuffer(codec, INPUT_TIMEOUT_US);
-        if (idx >= 0)
-            break;
-        if (idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-            fprintf(stderr, "unit %d: dequeue input error %zd\n", unit_no, idx);
-            return -1;
-        }
-    }
-    if (idx < 0) {
-        fprintf(stderr, "unit %d: no input buffer\n", unit_no);
-        return -1;
-    }
-
-    size_t cap = 0;
-    uint8_t *buf = AMediaCodec_getInputBuffer(codec, (size_t)idx, &cap);
-    if (!buf || cap < len) {
-        fprintf(stderr, "unit %d: input buffer too small (%zu < %zu)\n",
-                unit_no, cap, len);
-        return -1;
-    }
-    memcpy(buf, data, len);
-    media_status_t st = AMediaCodec_queueInputBuffer(
-        codec, (size_t)idx, 0, len, pts_us, flags);
-    if (st != AMEDIA_OK) {
-        fprintf(stderr, "unit %d: queueInputBuffer failed: %d\n", unit_no, st);
-        return -1;
-    }
-    fprintf(stderr, "submit unit=%d bytes=%zu pts_us=%" PRId64 " flags=0x%x\n",
-            unit_no, len, pts_us, flags);
-    return 0;
-}
 
 static const char *format_name(int32_t format)
 {
@@ -933,8 +820,8 @@ int main(int argc, char **argv)
     if (!file)
         return 65;
     struct nalu units[MAX_UNITS];
-    int nalu_count = 0;
-    if (split_annexb(file, file_len, units, MAX_UNITS, &nalu_count) != 0) {
+    int nalu_count = split_annexb(file, file_len, units);
+    if (!nalu_count) {
         fprintf(stderr, "no Annex-B NAL units\n");
         free(file);
         return 65;
@@ -944,10 +831,7 @@ int main(int argc, char **argv)
     size_t csd_len = 0;
     int have_sps = 0, have_pps = 0, vcl_count = 0;
     for (int i = 0; i < nalu_count; i++) {
-        size_t sc = start_code_len(units[i].data, units[i].len);
-        if (sc == 0 || units[i].len <= sc)
-            continue;
-        int type = units[i].data[sc] & 0x1f;
+        int type = units[i].type;
         if (type == 7) have_sps = 1;
         if (type == 8) have_pps = 1;
         if (type == 1 || type == 5) vcl_count++;
@@ -1043,22 +927,7 @@ int main(int argc, char **argv)
 
     if (submit_one(codec, csd, csd_len, 0, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, 0) < 0)
         goto fail;
-    for (int i = 0; i < nalu_count; i++) {
-        size_t sc = start_code_len(units[i].data, units[i].len);
-        if (sc == 0 || units[i].len <= sc)
-            continue;
-        int type = units[i].data[sc] & 0x1f;
-        if (type != 1 && type != 5)
-            continue;
-        int n = r.submitted;
-        expected_pts[n] = 100000 + (int64_t)n * 33333;
-        if (submit_one(codec, units[i].data, units[i].len,
-                       expected_pts[n], 0, n + 1) < 0)
-            goto fail;
-        r.submitted++;
-    }
-    if (submit_one(codec, (const uint8_t *)"", 0, 0,
-                   AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM, r.submitted + 1) < 0)
+    if (submit_frames(codec, units, nalu_count, expected_pts, &r.submitted) < 0)
         goto fail;
 
     int idle = 0;

@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-ndk=${ANDROID_NDK_HOME:-/root/MakeMaliGreatAgain/build/anland/android-toolchain/sdk/ndk/29.0.13113456}
-p="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
-s="$p/sysroot/usr/lib/aarch64-linux-android/35"
-b="$p/lib/clang/20/lib/linux/libclang_rt.builtins-aarch64-android.a"
-cc=${CC:-clang-19}
-ld=${LD:-/usr/bin/ld.lld-19}
-resource=${CLANG_RESOURCE_DIR:-"$p/lib/clang/20"}
+source "$root/scripts/ndk-avc.sh"
 mapper_flags=()
 gles_flags=()
 gles_libs=()
@@ -31,9 +25,6 @@ if [[ ${MMGA_AHB_GLES:-0} == 1 ]]; then
         output="$root/build/surface-ab24-handoff-probe"
     fi
 fi
-mkdir -p "$root/build"
-objects=$(mktemp -d /tmp/mmga-media-surface-reader-probe.XXXXXX)
-trap 'rm -r -- "$objects"' EXIT
 compile=("$cc" --target=aarch64-linux-android35 --sysroot="$p/sysroot" \
   -resource-dir "$resource" -O2 -Wall -Wextra -Werror -std=c11 \
   "${mapper_flags[@]}" "${gles_flags[@]}" -I"$root/surface" -c)
@@ -52,11 +43,5 @@ if [[ ${#gles_flags[@]} != 0 ]]; then
         link_objects+=("$objects/ab24-handoff.o")
     fi
 fi
-"$ld" -m aarch64linux --sysroot="$p/sysroot" -EL -z now -z relro \
-  --hash-style=gnu -pie -dynamic-linker /system/bin/linker64 --build-id \
-  -o "$output" "$s/crtbegin_dynamic.o" "${link_objects[@]}" \
-  -L"$s" "${gles_libs[@]}" \
-  -L"$s" -lmediandk -landroid -lnativewindow -lsync -lc -ldl -lm "$b" \
-  "$s/crtend_android.o" -rpath-link "$s"
-file "$output"
-readelf -l "$output" | grep -F 'interpreter'
+link_avc_probe 35 "$output" "${link_objects[@]}" "${gles_libs[@]}" \
+    -lmediandk -landroid -lnativewindow -lsync
