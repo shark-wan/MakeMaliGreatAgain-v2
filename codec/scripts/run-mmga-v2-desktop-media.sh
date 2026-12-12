@@ -11,7 +11,7 @@ if [[ ${1:-} == --help ]]; then usage; exit; fi
 if (( $# < 3 || $# > 4 )) || [[ ! $1 =~ ^[[:alnum:]][[:alnum:]_-]*$ ]]; then usage >&2; exit 2; fi
 container=$1 mode=$2 out=${!#}
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-source "$repo/scripts/opd2407-fault-boot.sh"
+source "$repo/scripts/mmga-v2-media-session.sh"
 case $mode in
     audio)
         (( $# == 3 )) || { usage >&2; exit 2; }
@@ -33,36 +33,12 @@ esac
 
 umask 077
 mkdir -- "$out"
-if [[ $serial == *:* ]]; then timeout 8s adb connect "$serial" >&2; fi
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then command="su -c '$command'"; fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-
-cli=$(device 8s 'for path in /data/local/Droidspaces/bin/droidspaces /data/local/droidspaces/bin/droidspaces; do
-    if test -x "$path"; then printf "%s\n" "$path"; break; fi
-done')
-case $cli in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf 'Droidspaces CLI unavailable.\n' >&2; exit 1;;
-esac
+mmga_connect >&2
 [[ $(device 5s 'getprop ro.product.model') == OPD2407 ]] || {
     printf 'This desktop media check is qualified for OPD2407.\n' >&2
     exit 1
 }
-guest() { device "$1" "$cli --name=$container --user=root --stdin run -- /bin/bash -s -- ${2:-}"; }
-read_transport() { guest 8s <"$repo/scripts/read-mmga-v2-desktop-transport.sh"; }
-boot=$(device 5s 'cat /proc/sys/kernel/random/boot_id')
-mmga_require_gpu_boot "$boot"
-pid=$(device 5s "$cli --name=$container pid")
-[[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 ]]
-same_session() {
-    [[ $(device 5s 'cat /proc/sys/kernel/random/boot_id') == "$boot" &&
-       $(device 5s "$cli --name=$container pid") == "$pid" ]]
-}
+mmga_media_session /run/mmga-desktop-media "Desktop media"
 focus() {
     device 8s 'dumpsys window | grep mCurrentFocus' |
         grep -E 'com\.anland\.consumer(\.mali)?/(\.|com\.anland\.consumer\.)(Main|Secondary)Activity\}'
@@ -72,27 +48,8 @@ transport=$(read_transport)
 read -r buffer kwin_pid <<<"$transport"
 [[ $buffer =~ ^(default|shm|dmabuf)$ && $kwin_pid =~ ^[1-9][0-9]*$ ]]
 printf 'container=%s\nandroid_boot=%s\ncontainer_pid=%s\nwayland_buffer=%s\nkwin_pid=%s\n' \
-    "$container" "$boot" "$pid" "$buffer" "$kwin_pid" >"$out/run.txt"
+    "$container" "$boot" "$target" "$buffer" "$kwin_pid" >"$out/run.txt"
 
-stage=
-cleanup() {
-    local status=$?
-    trap - EXIT
-    if [[ $stage =~ ^/run/mmga-desktop-media\.[[:alnum:]]{8}$ ]]; then
-        if same_session; then
-            device 10s "$cli --name=$container --user=root run -- /usr/bin/rm -r -- $stage" || status=1
-        else
-            status=1
-        fi
-    fi
-    mmga_finish_gpu_guard || status=1
-    printf 'Desktop media evidence in %s (exit %s)\n' "$out" "$status" >&2
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 stage=$(guest 10s <<'GUEST'
 set -euo pipefail
 test "$(stat -f -c %T /run)" = tmpfs
@@ -111,11 +68,9 @@ chmod 644 "$1/input"
 sha256sum "$1/input"
 GUEST
 diff -u <(awk '{print $1}' "$out/input.sha256") <(awk '{print $1}' "$out/staged.sha256")
-codec_log=/data/adb/modules/mmga_v2/components/media/run/daemon.log
 if [[ $mode == mpv ]]; then
     mmga_start_gpu_guard "$serial" "$boot" "$out"
-    begin=$(device 5s "stat -c %d:%i:%s $codec_log")
-    [[ $begin =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]
+    begin=$(codec_offset)
 fi
 result=0
 guest 37s "$stage $mode $buffer $kwin_pid" >"$out/run.log" 2>&1 <<'GUEST' || result=$?
@@ -166,22 +121,13 @@ fi
 PRIVATE
 GUEST
 printf '%s\n' "$result" >"$out/exit.txt"
-same_session
+same_container
 focus >"$out/foreground-after.txt"
 [[ $(read_transport) == "$transport" ]]
 if [[ $mode == mpv ]]; then
     mmga_check_gpu_guard
-    end=$(device 5s "stat -c %d:%i:%s $codec_log")
-    [[ $end =~ ^[0-9]+:[0-9]+:[0-9]+$ && ${begin%:*} == "${end%:*}" && ${begin##*:} -le ${end##*:} ]]
-    offset=$(( ${begin##*:} + 1 ))
-    length=$(( ${end##*:} - ${begin##*:} ))
-    device 8s '/system/bin/sh -s' >"$out/codec.log" <<ANDROID
-set -eu
-test "\$(stat -c %d:%i '$codec_log')" = '${begin%:*}'
-tail -c +$offset '$codec_log' | head -c $length
-test "\$(stat -c %d:%i '$codec_log')" = '${begin%:*}'
-ANDROID
-    [[ $(wc -c <"$out/codec.log") -eq $length ]]
+    end=$(codec_offset)
+    mmga_codec_log "$begin" "$end" "$out/codec.log"
     names=(mpv.log mpv.stdout wayland.log)
 else
     names=(test/result.json test/mic.log test/speaker.log)

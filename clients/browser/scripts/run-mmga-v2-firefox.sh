@@ -27,7 +27,7 @@ esac
 [[ ${1:-} =~ ^[[:alnum:]][[:alnum:]_-]*$ ]] || { usage >&2; exit 2; }
 container=$1
 shift
-archive= fixture= fixture_hash=-
+archive='' fixture='' fixture_hash=-
 case $mode in
     eos)
         [[ $# == 3 && -f $1 ]] || { usage >&2; exit 2; }
@@ -46,7 +46,7 @@ if [[ $mode != stock-apt-web ]]; then
 fi
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$scripts/../../.." && pwd -P)
-source "$repo/scripts/opd2407-fault-boot.sh"
+source "$repo/scripts/mmga-v2-media-session.sh"
 archive_hash=-
 if [[ -n $archive ]]; then
     archive_hash=$(sha256sum <"$archive")
@@ -60,60 +60,8 @@ umask 077
 mkdir -- "$out"
 if [[ -n $fixture ]]; then printf '%s  avc.mp4\n' "$fixture_hash" >"$out/inputs.sha256"; fi
 if [[ -n $archive ]]; then printf '%s  firefox.tar.xz\n' "$archive_hash" >>"$out/inputs.sha256"; fi
-if [[ $serial == *:* ]]; then timeout 8s adb connect "$serial" >"$out/adb-connect.log"; fi
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then command="su -c '$command'"; fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-cli=$(device 8s '/system/bin/sh -s' <<'ANDROID'
-for cli in /data/local/Droidspaces/bin/droidspaces /data/local/droidspaces/bin/droidspaces; do
-    if [ -x "$cli" ]; then printf '%s\n' "$cli"; exit; fi
-done
-exit 1
-ANDROID
-)
-case "$cli" in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) exit 1 ;;
-esac
-guest() { device "$1" "$cli --name=$container --user=root --stdin run -- /bin/bash -s -- ${2:-}"; }
-boot=$(device 5s 'cat /proc/sys/kernel/random/boot_id')
-mmga_require_gpu_boot "$boot"
-target=$(device 5s "$cli --name=$container pid")
-[[ $target =~ ^[1-9][0-9]*$ && $target != 1 ]]
-pid_namespace=$(device 5s "stat -Lc %i /proc/$target/ns/pid")
-[[ $pid_namespace =~ ^[0-9]+$ ]]
-same_container() {
-    [[ $(device 5s 'cat /proc/sys/kernel/random/boot_id') == "$boot" &&
-       $(device 5s "$cli --name=$container pid") == "$target" &&
-       $(device 5s "stat -Lc %i /proc/$target/ns/pid") == "$pid_namespace" ]]
-}
-
-stage=
-cleanup() {
-    local status=$?
-    trap - EXIT
-    trap '' HUP INT TERM
-    if [[ $stage =~ ^/var/tmp/mmga-firefox\.[[:alnum:]]{8}$ ]]; then
-        if same_container; then
-            device 10s "$cli --name=$container --user=root run -- /usr/bin/rm -r -- $stage" \
-                >"$out/cleanup.log" 2>&1 || status=1
-        else
-            status=1
-        fi
-    fi
-    mmga_finish_gpu_guard || status=1
-    printf 'Ubuntu Firefox evidence in %s (exit %s)\n' "$out" "$status"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
+if [[ $serial == *:* ]]; then mmga_connect >"$out/adb-connect.log"; else mmga_connect; fi
+mmga_media_session /var/tmp/mmga-firefox "Ubuntu Firefox"
 stage=$(guest 12s "$mode" <<'GUEST'
 set -euo pipefail
 . /etc/os-release
@@ -159,11 +107,9 @@ id MMGA
 if [[ $3 != - ]]; then dpkg-query -W libva2 libavcodec62 mmga-mesa-wayland mmga-vaapi; fi
 GUEST
 
-codec_log=/data/adb/modules/mmga_v2/components/media/run/daemon.log
 mmga_start_gpu_guard "$serial" "$boot" "$out"
 if [[ $mode != stock-apt-web ]]; then
-    begin=$(device 5s "stat -c %d:%i:%s $codec_log")
-    [[ $begin =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]
+    begin=$(codec_offset)
 fi
 run_status=0
 if [[ $mode == stock-apt-web ]]; then run_timeout=110; else run_timeout=70; fi
@@ -240,17 +186,8 @@ GUEST
     if (( run_status == 0 )); then [[ -s $out/baidu.json && -s $out/bing.json ]]; fi
     exit "$run_status"
 fi
-end=$(device 5s "stat -c %d:%i:%s $codec_log")
-[[ $end =~ ^[0-9]+:[0-9]+:[0-9]+$ && ${begin%:*} == "${end%:*}" && ${begin##*:} -le ${end##*:} ]]
-offset=$(( ${begin##*:} + 1 ))
-length=$(( ${end##*:} - ${begin##*:} ))
-device 8s '/system/bin/sh -s' >"$out/codec.log" <<ANDROID
-set -eu
-test "\$(stat -c %d:%i '$codec_log')" = '${begin%:*}'
-tail -c +$offset '$codec_log' | head -c $length
-test "\$(stat -c %d:%i '$codec_log')" = '${begin%:*}'
-ANDROID
-[[ $(wc -c <"$out/codec.log") -eq $length ]]
+end=$(codec_offset)
+mmga_codec_log "$begin" "$end" "$out/codec.log"
 guest 12s "$stage" <<'GUEST' | tar -xf - -C "$out"
 set -euo pipefail
 shopt -s nullglob

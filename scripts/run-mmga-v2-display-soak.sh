@@ -25,44 +25,15 @@ fi
 
 container=$1 duration=$2 out=$3
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-source "$repo/scripts/opd2407-fault-boot.sh"
+source "$repo/scripts/mmga-v2-device.sh"
 command -v ffmpeg >/dev/null
 umask 077
 mkdir -- "$out"
-if [[ $serial == *:* ]]; then timeout 8s adb connect "$serial" >&2; fi
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then
-        command="su -c '${command//\'/\'\\\'\'}'"
-    fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-
-cli=$(device 8s 'for path in /data/local/Droidspaces/bin/droidspaces /data/local/droidspaces/bin/droidspaces; do
-    if test -x "$path"; then printf "%s\n" "$path"; break; fi
-done')
-case $cli in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf 'Droidspaces CLI unavailable.\n' >&2; exit 1;;
-esac
-boot=$(device 5s 'cat /proc/sys/kernel/random/boot_id')
-pid=$(device 5s "$cli --name=$container pid")
-[[ $pid =~ ^[1-9][0-9]*$ ]]
-requested_buffer=$buffer
-kwin_pid=
-read_transport() {
-    device 8s "$cli --name=$container --user=root --stdin run -- /bin/bash -s" \
-        <"$repo/scripts/read-mmga-v2-desktop-transport.sh"
-}
-if [[ $requested_buffer == default ]]; then
-    transport=$(read_transport)
-    read -r buffer kwin_pid <<<"$transport"
-    [[ $buffer =~ ^(default|shm|dmabuf)$ && $kwin_pid =~ ^[1-9][0-9]*$ ]]
-fi
+mmga_connect >&2
+mmga_track_container
+mmga_resolve_buffer
 printf 'container=%s\nandroid_boot=%s\ncontainer_pid=%s\nduration_s=%s\nwayland_buffer=%s\nresolved_wayland_buffer=%s\nkwin_pid=%s\n' \
-    "$container" "$boot" "$pid" "$duration" "$requested_buffer" "$buffer" "$kwin_pid" >"$out/run.txt"
+    "$container" "$boot" "$target" "$duration" "$requested_buffer" "$buffer" "$kwin_pid" >"$out/run.txt"
 
 gles_job=
 vk_job=
@@ -139,8 +110,7 @@ device 8s 'dumpsys window | grep mCurrentFocus' >"$out/foreground-after.txt"
 cmp "$out/foreground-before.txt" "$out/foreground-after.txt"
 after_result=0
 check_desktop_image after || after_result=$?
-[[ $(device 5s 'cat /proc/sys/kernel/random/boot_id') == "$boot" &&
-   $(device 5s "$cli --name=$container pid") == "$pid" ]]
+same_container
 if [[ $requested_buffer == default ]]; then [[ $(read_transport) == "$transport" ]]; fi
 mmga_check_gpu_guard
 
