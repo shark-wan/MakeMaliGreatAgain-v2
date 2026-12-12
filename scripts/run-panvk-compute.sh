@@ -6,33 +6,14 @@
 set -euo pipefail
 project=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 runtime=${MMGA_RUNTIME:-/root/mmga-sessions/runtime}
-adb_serial=${ANDROID_SERIAL:-127.0.0.1:5555}
 container=${MMGA_CONTAINER:-Debian}
 uid=${MMGA_UID:-1000}
 gid=${MMGA_GID:-1000}
 groups=${MMGA_GROUPS:-786}
 stage=${MMGA_PANVK_STAGE:-/root/MakeMaliGreatAgain/build/panvk/source.7Qqq6gXI/stage}
 wayland=${MMGA_WAYLAND_PREFIX:-/root/MakeMaliGreatAgain/build/panvk/wayland-prefix/lib}
-frames=${MMGA_FRAMES:-10}
-warmup=${MMGA_WARMUP:-2}
-timestamps=${MMGA_TIMESTAMPS:-broad}
-barrier=${MMGA_COMPUTE_BARRIER:-none}
-dispatches=${MMGA_COMPUTE_DISPATCHES:-1}
-workload=${MMGA_COMPUTE_WORKLOAD:-recurrence}
-memory_type=${MMGA_COMPUTE_MEMORY_TYPE:-}
-local_size=${MMGA_RECURRENCE_LOCAL_SIZE:-4}
-[[ ${MMGA_GPU_SLOT_ACK:-0} == 1 ]] || {
-    printf 'run-panvk-compute: GPU run refused without MMGA_GPU_SLOT_ACK=1\n' >&2
-    exit 1
-}
-case $timestamps in
-    broad|compute|per-dispatch|off) ;;
-    *) echo "run-panvk-compute: invalid MMGA_TIMESTAMPS" >&2; exit 1 ;;
-esac
-case $barrier in
-    none|execution|memory) ;;
-    *) echo "run-panvk-compute: invalid MMGA_COMPUTE_BARRIER" >&2; exit 1 ;;
-esac
+source "$project/scripts/compute-options.sh"
+mmga_compute_run
 mesa=$stage/usr/lib/aarch64-linux-gnu
 [[ -r $mesa/libvulkan_panfrost.so ]] || {
     printf 'missing PanVK stage: %s\n' "$stage" >&2; exit 1
@@ -40,37 +21,6 @@ mesa=$stage/usr/lib/aarch64-linux-gnu
 [[ -d $wayland ]] || {
     printf 'missing Wayland prefix: %s\n' "$wayland" >&2; exit 1
 }
-case $workload in
-    recurrence) build=$project/build/perf ;;
-    vector-add|nonlinear) build=$project/build/perf/$workload ;;
-    *) echo "run-panvk-compute: unknown compute workload" >&2; exit 1 ;;
-esac
-case $local_size in
-    4) ;;
-    16|32|64|128)
-        if [[ $workload == vector-add ]]; then
-            echo 'MMGA_RECURRENCE_LOCAL_SIZE only applies to the recurrence workload' >&2
-            exit 1
-        fi
-        build+=/local-$local_size
-        ;;
-    *) echo "run-panvk-compute: invalid recurrence workgroup size" >&2; exit 1 ;;
-esac
-case ${MMGA_RECURRENCE_UNROLL:-1} in
-    1) ;;
-    8)
-        if [[ $workload != recurrence || ${MMGA_COMPUTE_RECURRENCE:-affine} != affine ]]; then
-            echo 'MMGA_RECURRENCE_UNROLL=8 requires the affine recurrence workload' >&2
-            exit 2
-        fi
-        build+=/unroll-8
-        ;;
-    *) echo 'MMGA_RECURRENCE_UNROLL must be 1 or 8' >&2; exit 2 ;;
-esac
-[[ $dispatches =~ ^[1-9][0-9]?$ && ( -z $memory_type || $memory_type =~ ^[0-9]{1,2}$ ) ]] ||
-    { echo "run-panvk-compute: invalid dispatch count or memory type" >&2; exit 1; }
-options="--dispatches $dispatches --list-memory --barrier $barrier"
-[[ -z $memory_type ]] || options+=" --memory-type $memory_type"
 bin=$build/compute-timing-linux
 [[ -x $bin ]] || {
     printf 'build first: scripts/run-compute-perf.sh build\n' >&2; exit 1

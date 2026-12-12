@@ -34,15 +34,31 @@ STATE = r"""
 date -u +%Y-%m-%dT%H:%M:%SZ
 printf 'boot_id='; cat /proc/sys/kernel/random/boot_id
 printf 'loadavg='; cat /proc/loadavg
+# Read one sysfs attribute at a time without launching cat or printf per field.
+read_attr() {
+    if [ -n "${KSH_VERSION:-}${BASH_VERSION:-}" ]; then
+        value=$(<"$1") 2>/dev/null
+    else
+        value=$(cat "$1" 2>/dev/null)
+    fi
+}
+state_row() {
+    if [ -n "${KSH_VERSION:-}" ]; then
+        print -r -- "$1	$2	$3	$4"
+    else
+        printf '%s\t%s\t%s\t%s\n' "$@"
+    fi
+}
 for node in /sys/class/thermal/thermal_zone*; do
-    type=$(cat "$node/type" 2>/dev/null) || continue
-    temp=$(cat "$node/temp" 2>/dev/null) || continue
-    printf 'thermal\t%s\t%s\t%s\n' "${node##*/}" "$type" "$temp"
+    read_attr "$node/type" || continue
+    type=$value
+    read_attr "$node/temp" || continue
+    state_row thermal "${node##*/}" "$type" "$value"
 done
 for node in /sys/class/devfreq/* /sys/class/devfreq-dev/*; do
     for field in name cur_freq min_freq max_freq governor; do
-        value=$(cat "$node/$field" 2>/dev/null) || continue
-        printf 'devfreq\t%s\t%s\t%s\n' "${node##*/}" "$field" "$value"
+        read_attr "$node/$field" || continue
+        state_row devfreq "${node##*/}" "$field" "$value"
     done
 done
 """
