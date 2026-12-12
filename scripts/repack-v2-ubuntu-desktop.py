@@ -14,11 +14,11 @@ LAUNCHER = "./usr/local/sbin/mmga-droidspaces-desktop"
 
 def read_script(archive_path, member_name):
     path = PurePosixPath(member_name)
-    _, count, found = inspect(archive_path, {path})
-    script = found.get(path)
-    require(script and script.name == member_name and script.isfile() and script.uid == script.gid == 0
-            and script.mode == 0o755 and "size" not in script.pax_headers, f"Unexpected metadata: {member_name}")
     with tarfile.open(archive_path, "r:") as archive:
+        count, found = inspect(archive, {path})
+        script = found.get(path)
+        require(script and script.name == member_name and script.isfile() and script.uid == script.gid == 0
+                and script.mode == 0o755 and "size" not in script.pax_headers, f"Unexpected metadata: {member_name}")
         return script, archive.extractfile(script).read(), count
 
 

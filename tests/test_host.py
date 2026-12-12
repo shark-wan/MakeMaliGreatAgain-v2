@@ -67,6 +67,19 @@ class HostChecks(unittest.TestCase):
             f.write(b"trailing garbage")
         self.assertNotEqual(append(base, "etc/test", self.work / "bad").returncode, 0)
 
+    def test_tar_global_pax(self):
+        # Global uid applies even to our appended USTAR header.
+        for uid in ("0", "123"):
+            base, output = self.work / f"base{uid}", self.work / f"out{uid}"
+            with tarfile.open(base, "w:", pax_headers={"uid": uid}) as archive:
+                archive.addfile(tarfile.TarInfo("container.config"))
+            script = ROOT / "scripts/repack-v2-ubuntu-obex.py"
+            result = subprocess.run([sys.executable, "-B", script, base, script, output,
+                                     "--mtime", "123"], capture_output=True)
+            self.assertEqual(result.returncode == 0, uid == "0", result.stderr)
+            if uid != "0":
+                self.assertIn(b"Unexpected tar metadata", result.stderr)
+
     def test_session(self):
         subprocess.run(["bash", "-euc", """
             source scripts/mmga-v2-device.sh
