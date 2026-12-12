@@ -3,53 +3,27 @@
 
 import argparse
 import hashlib
-from pathlib import Path
-import shutil
+from pathlib import Path, PurePosixPath
 import tarfile
 
+from ubuntu_tar import BLOCK, inspect, require, transfer
 
-PRESET = "container.config"
+
 LAUNCHER = "./usr/local/sbin/mmga-droidspaces-desktop"
-BLOCK = tarfile.BLOCKSIZE
 
 
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
-
-
-def inspect(archive_path, member_name):
+def read_script(archive_path, member_name):
+    path = PurePosixPath(member_name)
     with tarfile.open(archive_path, "r:") as archive:
-        first = archive.next()
-        require(first is not None and first.name == PRESET, "container.config must be the first tar member")
-        script = None
-        count = 0
-        for member in archive:
-            if count:
-                require(member.name != PRESET, "Duplicate container.config")
-            count += 1
-            if member.name == member_name:
-                require(script is None, f"Duplicate tar member: {member_name}")
-                script = member
-        require(script and script.isfile() and script.uid == script.gid == 0 and
-                script.mode == 0o755 and "size" not in script.pax_headers, f"Unexpected metadata: {member_name}")
+        count, found = inspect(archive, {path})
+        script = found.get(path)
+        require(script and script.name == member_name and script.isfile() and script.uid == script.gid == 0
+                and script.mode == 0o755 and "size" not in script.pax_headers, f"Unexpected metadata: {member_name}")
         return script, archive.extractfile(script).read(), count
 
 
-def transfer(before, after, count, *, verify=False):
-    while count:
-        size = min(count, 1024 * 1024)
-        data = before.read(size)
-        require(len(data) == size, "Input tar ended early")
-        if verify:
-            require(after.read(size) == data, "Unmodified tar bytes differ")
-        else:
-            after.write(data)
-        count -= size
-
-
 def repack(base, expected, replacement, output, member_name=LAUNCHER):
-    old, old_bytes, count = inspect(base, member_name)
+    old, old_bytes, count = read_script(base, member_name)
     updated = replacement.read_bytes()
     require(hashlib.sha256(old_bytes).hexdigest() == expected, f"Installed script digest differs: {member_name}")
     require(old_bytes != updated and updated.startswith(b"#!/usr/bin/env bash\n"), "Expected a revised Bash script")
@@ -59,8 +33,7 @@ def repack(base, expected, replacement, output, member_name=LAUNCHER):
 
     with base.open("rb") as before, output.open("xb") as after:
         transfer(before, after, start)
-        original_header = before.read(BLOCK)
-        header = bytearray(original_header)
+        header = bytearray(before.read(BLOCK))
         require(int(header[124:136].strip(b"\0 "), 8) == old.size, "Unexpected script size encoding")
         header[124:136] = f"{len(updated):011o}\0".encode()
         header[148:156] = b" " * 8
@@ -70,11 +43,11 @@ def repack(base, expected, replacement, output, member_name=LAUNCHER):
         after.write(b"\0" * (-len(updated) % BLOCK))
         revised_end = after.tell()
         before.seek(old_end)
-        shutil.copyfileobj(before, after)
+        transfer(before, after, tail)
         padding = -after.tell() % tarfile.RECORDSIZE
         after.write(b"\0" * padding)
 
-    revised, revised_bytes, revised_count = inspect(output, member_name)
+    revised, revised_bytes, revised_count = read_script(output, member_name)
     require(revised_count == count and revised.offset_data == old.offset_data and revised_bytes == updated,
             "Unexpected repacked script")
     require(revised.pax_headers == old.pax_headers, "Script metadata changed")

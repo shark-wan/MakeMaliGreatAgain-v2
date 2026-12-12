@@ -38,17 +38,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-#include <errno.h>
-#include <inttypes.h>
-#include <sched.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <unistd.h>
-#include <vulkan/vulkan.h>
+#include "timing.h"
 #include "compute_recurrence.spv.h"
 
 #ifdef MMGA_COMPUTE_VECTOR_ADD
@@ -73,11 +63,8 @@
 #endif
 #define INPUT_SEED 0x12345678u
 #define LANE_STRIDE 2654435761u
-#define MAX_FRAMES 10000
-#define MAX_WARMUP 10000
 #define MAX_DISPATCHES 64u
 
-enum expected_driver { EXPECT_ANY, EXPECT_ARM, EXPECT_PANVK, EXPECT_LLVMPIPE };
 enum timestamp_mode {
     TIMESTAMP_BROAD, TIMESTAMP_COMPUTE, TIMESTAMP_PER_DISPATCH, TIMESTAMP_OFF
 };
@@ -94,104 +81,6 @@ struct options {
     bool list_memory;
     const char *dump;
 };
-
-static void die(const char *what)
-{
-    fprintf(stderr, "FAIL %s\n", what);
-    exit(1);
-}
-
-static void vk_ok(VkResult result, const char *what)
-{
-    if (result != VK_SUCCESS) {
-        fprintf(stderr, "FAIL %s (VkResult %d)\n", what, (int)result);
-        exit(1);
-    }
-}
-
-static int64_t now_ns(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        die("clock_gettime");
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *)a;
-    uint64_t bv = *(const uint64_t *)b;
-    return (av > bv) - (av < bv);
-}
-
-static uint64_t percentile(const uint64_t *sorted, int n, int p)
-{
-    int index = (n - 1) * p / 100;
-    return sorted[index];
-}
-
-static void print_stats(const char *name, const uint64_t *values, int n)
-{
-    uint64_t *sorted = malloc((size_t)n * sizeof(*sorted));
-    uint64_t sum = 0;
-    if (!sorted)
-        die("malloc stats");
-    memcpy(sorted, values, (size_t)n * sizeof(*sorted));
-    qsort(sorted, (size_t)n, sizeof(*sorted), cmp_u64);
-    for (int i = 0; i < n; i++)
-        sum += values[i];
-    printf("PERF-STAT %s min=%" PRIu64 " p10=%" PRIu64
-           " median=%" PRIu64 " p90=%" PRIu64 " max=%" PRIu64
-           " mean=%.1f\n",
-           name, sorted[0], percentile(sorted, n, 10),
-           percentile(sorted, n, 50), percentile(sorted, n, 90),
-           sorted[n - 1], (double)sum / (double)n);
-    free(sorted);
-}
-
-static int read_max_thermal(double *temperature, char *zone, size_t zone_len)
-{
-    double max_c = -1.0;
-    char max_name[64] = "none";
-    for (int i = 0; i < 128; i++) {
-        char path[128];
-        char text[64];
-        FILE *file;
-        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", i);
-        file = fopen(path, "r");
-        if (!file)
-            continue;
-        if (fgets(text, sizeof(text), file)) {
-            long raw = strtol(text, NULL, 10);
-            double celsius = raw > 1000 ? (double)raw / 1000.0 : (double)raw;
-            if (celsius > max_c) {
-                snprintf(path, sizeof(path),
-                         "/sys/class/thermal/thermal_zone%d/type", i);
-                FILE *type_file = fopen(path, "r");
-                if (type_file) {
-                    if (fgets(max_name, sizeof(max_name), type_file))
-                        max_name[strcspn(max_name, "\r\n")] = '\0';
-                    fclose(type_file);
-                }
-                max_c = celsius;
-            }
-        }
-        fclose(file);
-    }
-    *temperature = max_c;
-    snprintf(zone, zone_len, "%s", max_name);
-    return max_c >= 0.0 ? 0 : -1;
-}
-
-static uint64_t hash_bytes(const uint8_t *data, size_t size)
-{
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (size_t i = 0; i < size; i++) {
-        hash ^= data[i];
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
 
 #ifdef MMGA_COMPUTE_VECTOR_ADD
 static float vector_input(uint32_t lane, uint32_t seed)
@@ -227,18 +116,7 @@ static void verify_slice(const void *slice, uint32_t dispatch, bool completed)
 #else
 static uint32_t lane_input(uint32_t lane)
 {
-    return INPUT_SEED + lane * UINT32_C(2654435761);
-}
-
-static uint32_t recurrence(uint32_t value)
-{
-    for (uint32_t i = 0; i < RECURRENCE_STEPS; i++) {
-        value = value * UINT32_C(1664525) + UINT32_C(1013904223);
-#ifdef MMGA_COMPUTE_NONLINEAR
-        value ^= value >> 13u;
-#endif
-    }
-    return value;
+    return INPUT_SEED + lane * LANE_STRIDE;
 }
 
 static void initialize_slice(void *slice, uint32_t dispatch)
@@ -254,9 +132,30 @@ static void initialize_slice(void *slice, uint32_t dispatch)
 static void verify_slice(const void *slice, uint32_t dispatch, bool completed)
 {
     const uint32_t *words = slice;
+    uint32_t mul = 1664525u, add = 1013904223u;
+#ifndef MMGA_COMPUTE_NONLINEAR
+    // Compose f(x) = mul*x + add with itself modulo 2^32. The same
+    // transform applies to every lane. Leave the measured shader untouched.
+    _Static_assert(RECURRENCE_STEPS && !(RECURRENCE_STEPS & (RECURRENCE_STEPS - 1)),
+                   "affine step count must be a power of two");
+    for (uint32_t n = RECURRENCE_STEPS; n > 1; n >>= 1) {
+        add += mul * add;
+        mul *= mul;
+    }
+#endif
     for (uint32_t lane = 0; lane < LANES; lane++) {
         uint32_t input = lane_input(lane + dispatch * LANES);
-        uint32_t expected = completed ? recurrence(input) : input;
+        uint32_t expected = input;
+        if (completed) {
+#ifdef MMGA_COMPUTE_NONLINEAR
+            for (uint32_t i = 0; i < RECURRENCE_STEPS; i++) {
+                expected = mul * expected + add;
+                expected ^= expected >> 13u;
+            }
+#else
+            expected = mul * input + add;
+#endif
+        }
         if (words[lane] != input || words[LANES + lane] != expected) {
             fprintf(stderr, "FAIL dispatch %u lane %u output=0x%08x expected=0x%08x\n",
                     dispatch, lane, words[LANES + lane], expected);
@@ -320,20 +219,6 @@ static void copy_storage(VkDevice device, VkQueue queue, VkCommandPool pool,
           "wait for storage copy");
     vk_ok(vkResetFences(device, 1, &fence), "reset copy fence");
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-}
-
-static const char *driver_name(VkDriverId id)
-{
-    switch (id) {
-    case VK_DRIVER_ID_ARM_PROPRIETARY:
-        return "ARM_PROPRIETARY";
-    case VK_DRIVER_ID_MESA_PANVK:
-        return "MESA_PANVK";
-    case VK_DRIVER_ID_MESA_LLVMPIPE:
-        return "MESA_LLVMPIPE";
-    default:
-        return "OTHER";
-    }
 }
 
 static void usage(const char *program)
@@ -441,79 +326,6 @@ static int parse_args(int argc, char **argv, struct options *opt)
     return 0;
 }
 
-static VkInstance create_instance(uint32_t *instance_api)
-{
-    const uint32_t versions[] = {
-        VK_API_VERSION_1_3, VK_API_VERSION_1_2, VK_API_VERSION_1_1};
-    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
-        VkApplicationInfo app = {
-            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            .pApplicationName = "mmga-compute-perf",
-            .apiVersion = versions[i],
-        };
-        VkInstanceCreateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            .pApplicationInfo = &app,
-        };
-        VkInstance instance = VK_NULL_HANDLE;
-        VkResult result = vkCreateInstance(&info, NULL, &instance);
-        if (result == VK_SUCCESS) {
-            *instance_api = versions[i];
-            return instance;
-        }
-        if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
-            vk_ok(result, "vkCreateInstance");
-    }
-    die("no supported Vulkan instance API version");
-    return VK_NULL_HANDLE;
-}
-
-static VkPhysicalDevice choose_device(VkInstance instance,
-                                      const struct options *opt,
-                                      VkPhysicalDeviceProperties *props,
-                                      VkPhysicalDeviceDriverProperties *driver)
-{
-    uint32_t count = 0;
-    vk_ok(vkEnumeratePhysicalDevices(instance, &count, NULL),
-          "enumerate device count");
-    if (count == 0)
-        die("no Vulkan physical devices");
-    VkPhysicalDevice *devices = malloc((size_t)count * sizeof(*devices));
-    if (!devices)
-        die("malloc devices");
-    vk_ok(vkEnumeratePhysicalDevices(instance, &count, devices),
-          "enumerate devices");
-    VkPhysicalDevice chosen = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < count; i++) {
-        VkPhysicalDeviceDriverProperties candidate_driver = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-        VkPhysicalDeviceProperties2 candidate_props = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &candidate_driver,
-        };
-        vkGetPhysicalDeviceProperties2(devices[i], &candidate_props);
-        int matches = 0;
-        if (opt->expect == EXPECT_ARM)
-            matches = candidate_driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY;
-        else if (opt->expect == EXPECT_PANVK)
-            matches = candidate_driver.driverID == VK_DRIVER_ID_MESA_PANVK;
-        else if (opt->expect == EXPECT_LLVMPIPE)
-            matches = candidate_driver.driverID == VK_DRIVER_ID_MESA_LLVMPIPE;
-        else
-            matches = strstr(candidate_props.properties.deviceName, "Mali") ||
-                      strstr(candidate_props.properties.deviceName, "llvmpipe");
-        if (matches && chosen == VK_NULL_HANDLE) {
-            chosen = devices[i];
-            *props = candidate_props.properties;
-            *driver = candidate_driver;
-        }
-    }
-    free(devices);
-    if (chosen == VK_NULL_HANDLE)
-        die("requested Vulkan driver not found");
-    return chosen;
-}
-
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -545,70 +357,14 @@ int main(int argc, char **argv)
                      sizeof(thermal_start_zone));
 
     uint32_t instance_api = 0;
-    VkInstance instance = create_instance(&instance_api);
+    VkInstance instance = create_instance("mmga-compute-perf", &instance_api);
     VkPhysicalDeviceProperties props;
-    VkPhysicalDeviceDriverProperties driver = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    VkPhysicalDevice physical =
-        choose_device(instance, &opt, &props, &driver);
+    VkPhysicalDevice physical = choose_device(instance, opt.expect, &props, "PERF-DEVICE");
 
-    if (opt.expect == EXPECT_ARM || opt.expect == EXPECT_PANVK) {
-        if (props.vendorID != 0x13b5) {
-            fprintf(stderr, "FAIL expected ARM vendor 0x13b5, got 0x%04x\n",
-                    props.vendorID);
-            return 1;
-        }
-    }
-    printf("PERF-DEVICE name=\"%s\" vendor=0x%04x device=0x%08x "
-           "api=%u.%u.%u driver_id=%d driver=\"%s\" driver_info=\"%s\"\n",
-           props.deviceName, props.vendorID, props.deviceID,
-           VK_API_VERSION_MAJOR(props.apiVersion),
-           VK_API_VERSION_MINOR(props.apiVersion),
-           VK_API_VERSION_PATCH(props.apiVersion), (int)driver.driverID,
-           driver_name(driver.driverID), driver.driverInfo);
-
-    uint32_t family_count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);
-    if (family_count == 0)
-        die("no queue families");
-    VkQueueFamilyProperties *families =
-        malloc((size_t)family_count * sizeof(*families));
-    if (!families)
-        die("malloc queue families");
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, families);
-    uint32_t queue_family = UINT32_MAX;
-    for (uint32_t i = 0; i < family_count; i++) {
-        if (!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
-            continue;
-        if (families[i].timestampValidBits > 0) {
-            queue_family = i;
-            break;
-        }
-        if (!timestamp_enabled && queue_family == UINT32_MAX)
-            queue_family = i;
-    }
-    if (queue_family == UINT32_MAX)
-        die(timestamp_enabled ? "no timestamp-capable compute queue" : "no compute queue");
-    uint32_t timestamp_bits = families[queue_family].timestampValidBits;
-    free(families);
-
-    float priority = 1.0f;
-    VkDeviceQueueCreateInfo queue_info = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = queue_family,
-        .queueCount = 1,
-        .pQueuePriorities = &priority,
-    };
-    VkDeviceCreateInfo device_info = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue_info,
-    };
-    VkDevice device;
-    vk_ok(vkCreateDevice(physical, &device_info, NULL, &device),
-          "vkCreateDevice");
     VkQueue queue;
-    vkGetDeviceQueue(device, queue_family, 0, &queue);
+    uint32_t queue_family, timestamp_bits;
+    VkDevice device = create_device(physical, VK_QUEUE_COMPUTE_BIT, timestamp_enabled,
+                                    &queue, &queue_family, &timestamp_bits);
 
     VkDeviceSize alignment = props.limits.minStorageBufferOffsetAlignment;
     VkDeviceSize stride = ((BUFFER_BYTES + alignment - 1) / alignment) * alignment;
@@ -956,7 +712,8 @@ int main(int argc, char **argv)
             die("fopen dump");
         if (fwrite(host_bytes, 1, buffer_bytes, dump) != buffer_bytes)
             die("fwrite dump");
-        fclose(dump);
+        if (fclose(dump) != 0)
+            die("fclose dump");
     }
 
     if (timestamp_enabled)

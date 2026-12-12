@@ -19,14 +19,8 @@ fi
 case $2 in apply-shm|apply-dmabuf|verify-shm|verify-dmabuf|verify-default|restore) ;; *) usage >&2; exit 2;; esac
 container=$1 action=$2
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-if [[ $serial == *:* ]]; then timeout 8s adb connect "$serial" >&2; fi
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then command="su -c '$command'"; fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
+source "$repo/scripts/mmga-v2-device.sh"
+mmga_connect >&2
 
 if [[ $action != restore ]]; then
     model=$(device 8s 'getprop ro.product.model')
@@ -39,15 +33,6 @@ if [[ $action == apply-dmabuf || $action == verify-default ]]; then
         exit 1
     }
 fi
-cli=$(device 8s 'test ! -x /data/local/Droidspaces/bin/droidspaces || echo /data/local/Droidspaces/bin/droidspaces')
-if [[ -z $cli ]]; then
-    cli=$(device 8s 'test ! -x /data/local/droidspaces/bin/droidspaces || echo /data/local/droidspaces/bin/droidspaces')
-fi
-case $cli in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf 'Droidspaces CLI unavailable.\n' >&2; exit 1;;
-esac
-
 {
     cat "$repo/scripts/mmga-v2-desktop-buffer-ab.py"
     printf '\n\nmain(r"""\n'

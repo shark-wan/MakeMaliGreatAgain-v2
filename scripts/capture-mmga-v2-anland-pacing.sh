@@ -26,37 +26,11 @@ processor=$(realpath -e -- "$2")
 [[ -x $processor ]]
 out=$3
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-source "$repo/scripts/opd2407-fault-boot.sh"
+source "$repo/scripts/mmga-v2-device.sh"
 umask 077
 mkdir -- "$out"
-requested_buffer=$buffer
-timeout -k 2s 25s "$repo/scripts/mmga-v2-probe.sh" "$serial" >"$out/android.tsv"
-cli=$(awk -F '\t' '$1 == "droidspaces_binary" {print $2}' "$out/android.tsv")
-case "$cli" in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf '%s\n' 'Droidspaces CLI unavailable.' >&2; exit 1;;
-esac
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then
-        command="su -c '${command//\'/\'\\\'\'}'"
-    fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-
-kwin_pid=
-read_transport() {
-    device 8s "$cli --name=$container --user=root --stdin run -- /bin/bash -s" \
-        <"$repo/scripts/read-mmga-v2-desktop-transport.sh"
-}
-if [[ $requested_buffer == default ]]; then
-    transport=$(read_transport)
-    read -r buffer kwin_pid <<<"$transport"
-    [[ $buffer =~ ^(default|shm|dmabuf)$ && $kwin_pid =~ ^[1-9][0-9]*$ ]]
-fi
+mmga_connect "$out/android.tsv"
+mmga_resolve_buffer
 printf 'wayland_buffer=%s\nresolved_wayland_buffer=%s\nkwin_pid=%s\n' \
     "$requested_buffer" "$buffer" "$kwin_pid" >"$out/run.txt"
 
@@ -71,9 +45,7 @@ capture_layer() {
         "$out/layers-$phase.txt"
 }
 
-boot=$(device 5s 'cat /proc/sys/kernel/random/boot_id')
-target=$(device 5s "$cli --name=$container pid")
-[[ $target =~ ^[1-9][0-9]*$ ]]
+mmga_track_container
 if ! layer=$(capture_layer before) || [[ -z $layer || $layer == *$'\n'* ]]; then
     printf '%s\n' 'Foreground Anland must have one SurfaceView BLAST layer.' >&2
     exit 1
@@ -160,8 +132,7 @@ for _ in {1..10}; do
 done
 [[ $trace_command != *"$trace_path"* ]]
 trace_pid=
-if [[ $(device 5s 'cat /proc/sys/kernel/random/boot_id') != "$boot" ||
-      $(device 5s "$cli --name=$container pid") != "$target" ]]; then
+if ! same_container; then
     printf '%s\n' 'Android boot or Droidspaces session changed during capture.' >&2
     exit 1
 fi

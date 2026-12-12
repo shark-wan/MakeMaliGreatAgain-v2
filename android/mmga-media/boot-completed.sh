@@ -16,29 +16,9 @@ payload=$module/payload/termux-va
 runtime=$module/run
 p010_config_dir=/data/adb/mmga-vaapi
 protocol_hash=53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3
-staging=
-daemon_pid=
-endpoint_id=
-
-log() {
-    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"
-}
 
 enabled() {
     [ -f "$module_root/module.prop" ] && [ ! -e "$module_root/disable" ] && [ ! -e "$module_root/remove" ]
-}
-
-supervisor_active() {
-    # Pass the pinned directory to awk even with mksh's close-on-exec default.
-    awk '$1 == "State:" { live=($2 != "Z" && $2 != "X") } END { exit !live }' \
-        /proc/self/fd/7/status 7<&7 2>/dev/null
-}
-
-container_pid() {
-    local candidate
-    candidate=$(timeout 4 "$cli" "--name=$container" pid 2>/dev/null) || return 1
-    case "$candidate" in ''|0*|1|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$candidate"
 }
 
 matches_container() {
@@ -117,9 +97,9 @@ case "$#" in
         case "$1" in
             --check-host) check_host; exit "$?";;
             --probe)
-                check_host && find_cli && pid=$(container_pid) || exit 1
-                matches_container "$pid" || { log "$container is not a matching MMGA v2 runtime."; exit 1; }
-                log "MMGA v2 runtime ready on $container (PID $pid, client GID $client)."
+                check_host && find_cli && read_container_pid || exit 1
+                matches_container "$bridge_pid" || { log "$container is not a matching MMGA v2 runtime."; exit 1; }
+                log "MMGA v2 runtime ready on $container (PID $bridge_pid, client GID $client)."
                 select_decode_mode
                 log "Configured HEVC P010 decoder: ${TERMUX_VA_HEVC_P010_DECODER:-disabled}."
                 exit 0;;
@@ -131,24 +111,15 @@ esac
 enabled || exit 0
 check_host || exit 1
 mkdir -p -m 0700 "$runtime" || exit 1
-exec 7<"/proc/$$" || exit 1
-exec 9>"$runtime/service.lock" || exit 1
-lock_checks=60
-until flock -n 9 9>&9; do
-    [ "$lock_checks" -gt 0 ] || exit 0
-    sleep 0.2
-    lock_checks=$((lock_checks - 1))
-done
-exec >"$runtime/service.log" 2>&1
+lock_bridge
 trap 'exit 0' HUP INT TERM
 select_decode_mode
 log "Configured HEVC P010 decoder: ${TERMUX_VA_HEVC_P010_DECODER:-disabled}."
 log "Waiting for $container on boot $(cat /proc/sys/kernel/random/boot_id)."
 while enabled; do
     if [ "$(getprop sys.boot_completed)" = 1 ] && find_cli; then
-        pid=$(container_pid) || pid=
-        if [ -n "$pid" ]; then
-            serve_container "$pid" &
+        if read_container_pid; then
+            serve_container "$bridge_pid" &
             wait "$!" || :
         fi
     fi

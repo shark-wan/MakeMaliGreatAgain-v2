@@ -40,64 +40,13 @@ fi
 container=$1 fixture=$2 out=$3
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$scripts/../../.." && pwd -P)
-source "$repo/scripts/opd2407-fault-boot.sh"
+source "$repo/scripts/mmga-v2-media-session.sh"
 umask 077
 mkdir -- "$out"
 printf 'mali_gpu_sandbox_start_early=%s\nmali_render_node_override=%s\nbrowser=%s\n' \
     "$early_sandbox" "$render_node" "$browser" >"$out/run-options.txt"
-timeout -k 2s 25s "$repo/scripts/mmga-v2-probe.sh" "$serial" >"$out/android.tsv"
-cli=$(awk -F '\t' '$1 == "droidspaces_binary" {print $2}' "$out/android.tsv")
-case "$cli" in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf '%s\n' 'Droidspaces CLI unavailable.' >&2; exit 1;;
-esac
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    # Commands contain only trusted literals and validated arguments.
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then command="su -c '$command'"; fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-android() { device "$1" '/system/bin/sh -s'; }
-guest() { device "$1" "$cli --name=$container --user=root --stdin run -- /bin/bash -s -- ${2:-}"; }
-boot=$(device 5s 'cat /proc/sys/kernel/random/boot_id')
-mmga_require_gpu_boot "$boot"
-target=$(device 5s "$cli --name=$container pid")
-[[ $target =~ ^[1-9][0-9]*$ && $target != 1 ]]
-pid_namespace=$(device 5s "stat -Lc %i /proc/$target/ns/pid")
-[[ $pid_namespace =~ ^[0-9]+$ ]]
-same_container() {
-    [[ $(device 5s 'cat /proc/sys/kernel/random/boot_id') == "$boot" &&
-       $(device 5s "$cli --name=$container pid") == "$target" &&
-       $(device 5s "stat -Lc %i /proc/$target/ns/pid") == "$pid_namespace" ]]
-}
-
-stage=
-cleanup() {
-    local status=$?
-    trap - EXIT
-    trap '' HUP INT TERM
-    if [[ $stage =~ ^/run/mmga-chrome\.[[:alnum:]]{8}$ ]]; then
-        if same_container && guest 10s "$stage" >>"$out/cleanup.log" 2>&1 <<'GUEST'
-set -euo pipefail
-rm -r -- "$1"
-GUEST
-        then
-            printf 'Guest stage removed.\n' >>"$out/cleanup.log"
-        else
-            status=1
-        fi
-    fi
-    mmga_finish_gpu_guard || status=1
-    printf 'Chrome qualification evidence in %s (exit %s)\n' "$out" "$status"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
+mmga_connect "$out/android.tsv"
+mmga_media_session /run/mmga-chrome "Chrome qualification"
 stage=$(guest 12s "$browser" <<'GUEST'
 set -euo pipefail
 . /etc/os-release
@@ -258,13 +207,10 @@ read_result() {
     device 8s "cat /proc/$target/root$stage/$round/$name" >"$out/$round-$name"
 }
 
-codec_log=/data/adb/modules/mmga_v2/components/media/run/daemon.log
-codec_offset() { device 5s "stat -c %d:%i:%s $codec_log"; }
 mmga_start_gpu_guard "$serial" "$boot" "$out"
 for round in default mali; do
     same_container
     codec_begin=$(codec_offset)
-    [[ $codec_begin =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]
     round_status=0
     run_chrome "$round" || round_status=$?
     printf '%s\n' "$round_status" >"$out/$round-exit.txt"
@@ -275,16 +221,9 @@ for round in default mali; do
         device 8s "cat /proc/$target/root$stage/$round-$name" >"$out/$round-$name" || :
     done
     codec_end=$(codec_offset)
-    if [[ $codec_end =~ ^[0-9]+:[0-9]+:[0-9]+$ && ${codec_begin%:*} == "${codec_end%:*}" &&
+    if [[ ${codec_begin%:*} == "${codec_end%:*}" &&
           ${codec_begin##*:} -le ${codec_end##*:} ]]; then
-        offset=$(( ${codec_begin##*:} + 1 ))
-        length=$(( ${codec_end##*:} - ${codec_begin##*:} ))
-        device 8s "/system/bin/sh -s" >"$out/$round-codec.log" <<ANDROID
-set -eu
-test "\$(stat -c %d:%i '$codec_log')" = '${codec_begin%:*}'
-tail -c +$offset '$codec_log' | head -c $length
-test "\$(stat -c %d:%i '$codec_log')" = '${codec_begin%:*}'
-ANDROID
+        mmga_codec_log "$codec_begin" "$codec_end" "$out/$round-codec.log"
     fi
 done
 python3 "$scripts/verify-mmga-v2-chrome.py" "$out"

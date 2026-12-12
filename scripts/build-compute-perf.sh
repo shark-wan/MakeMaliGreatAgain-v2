@@ -10,69 +10,9 @@ ndk=${ANDROID_NDK_ROOT:-$shared/build/anland/android-toolchain/sdk/ndk/29.0.1311
 ndk_toolchain=$ndk/toolchains/llvm/prebuilt/linux-x86_64
 syroot=$ndk_toolchain/sysroot
 
-output_base=${MMGA_PERF_OUTPUT_DIR:-$project/build/perf}
-out=$output_base
-compute_options=()
-compute_source=compute_recurrence.comp
-case ${MMGA_COMPUTE_RECURRENCE:-affine} in
-    affine) ;;
-    nonlinear)
-        out+=/nonlinear
-        compute_options=(-DMMGA_COMPUTE_NONLINEAR=1)
-        ;;
-    *)
-        printf 'MMGA_COMPUTE_RECURRENCE must be affine or nonlinear\n' >&2
-        exit 2
-        ;;
-esac
-case ${MMGA_COMPUTE_WORKLOAD:-recurrence} in
-    recurrence) ;;
-    nonlinear)
-        out=$output_base/nonlinear
-        compute_options=(-DMMGA_COMPUTE_NONLINEAR=1)
-        ;;
-    vector-add)
-        out=$output_base/vector-add
-        compute_source=compute_vector_add.comp
-        compute_options=(-DMMGA_COMPUTE_VECTOR_ADD=1)
-        ;;
-    *)
-        printf 'MMGA_COMPUTE_WORKLOAD must be recurrence, nonlinear or vector-add\n' >&2
-        exit 2
-        ;;
-esac
-local_size=${MMGA_RECURRENCE_LOCAL_SIZE:-4}
-case $local_size in
-    4) ;;
-    16|32|64|128)
-        if [[ $compute_source != compute_recurrence.comp ]]; then
-            echo 'MMGA_RECURRENCE_LOCAL_SIZE only applies to the recurrence workload' >&2
-            exit 2
-        fi
-        out+=/local-$local_size
-        compute_options+=("-DMMGA_RECURRENCE_LOCAL_SIZE=$local_size")
-        ;;
-    *)
-        echo 'MMGA_RECURRENCE_LOCAL_SIZE must be 4, 16, 32, 64, or 128' >&2
-        exit 2
-        ;;
-esac
-case ${MMGA_RECURRENCE_UNROLL:-1} in
-    1) ;;
-    8)
-        if [[ ${MMGA_COMPUTE_WORKLOAD:-recurrence} != recurrence ||
-              ${MMGA_COMPUTE_RECURRENCE:-affine} != affine ]]; then
-            echo 'MMGA_RECURRENCE_UNROLL=8 requires the affine recurrence workload' >&2
-            exit 2
-        fi
-        out+=/unroll-8
-        compute_options+=(-DMMGA_COMPUTE_UNROLL8=1)
-        ;;
-    *)
-        echo 'MMGA_RECURRENCE_UNROLL must be 1 or 8' >&2
-        exit 2
-        ;;
-esac
+source "$project/scripts/compute-options.sh"
+mmga_compute_variant
+out=$build
 mkdir -p "$out"
 
 glslang=${GLSLANG_VALIDATOR:-glslangValidator}
@@ -133,6 +73,11 @@ fi
 if [[ ${MMGA_PERF_HOSTPID:-0} == 1 ]]; then
     "$cc" -O2 -Wall -Wextra -Werror -static -o "$out/mmga-hostpid-exec" \
         "$project/scripts/mmga-hostpid-exec.c"
+fi
+
+if [[ ${MMGA_PERF_LINUX_ONLY:-0} == 1 ]]; then
+    sha256sum "$out"/*.spv "$out/compute-timing-linux" "$out/graphics-timing-linux"
+    exit 0
 fi
 
 # On x86-64 use the NDK compiler. An ARM64 build host needs its own clang

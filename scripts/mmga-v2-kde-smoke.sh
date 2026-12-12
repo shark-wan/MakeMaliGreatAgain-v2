@@ -18,26 +18,8 @@ if (( $# != 1 )) || [[ ! $1 =~ ^[[:alnum:]][[:alnum:]_-]*$ ]]; then
 fi
 container=$1
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-if [[ $serial == *:* ]]; then timeout 8s adb connect "$serial" >&2; fi
-adb=(adb -s "$serial" shell -T)
-remote_uid=$(timeout 8s "${adb[@]}" 'id -u')
-device() {
-    local limit=$1 command=$2
-    if [[ ${remote_uid%$'\r'} != 0 ]]; then command="su -c '$command'"; fi
-    timeout -k 2s "$limit" "${adb[@]}" "$command"
-}
-
-cli=$(device 8s '/system/bin/sh -s' <<'ANDROID'
-for cli in /data/local/Droidspaces/bin/droidspaces /data/local/droidspaces/bin/droidspaces; do
-    if [ -x "$cli" ]; then printf '%s\n' "$cli"; exit; fi
-done
-exit 1
-ANDROID
-)
-case $cli in
-    /data/local/Droidspaces/bin/droidspaces|/data/local/droidspaces/bin/droidspaces) ;;
-    *) printf 'Droidspaces CLI unavailable.\n' >&2; exit 1 ;;
-esac
+source "$scripts/mmga-v2-device.sh"
+mmga_connect >&2
 
 {
     cat <<'GUEST'

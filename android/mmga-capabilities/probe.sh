@@ -6,14 +6,17 @@ export PATH
 [ "$(id -u)" = 0 ] || { printf '%s\n' 'Root is required for the Android capability probe.' >&2; exit 1; }
 set -eu
 
+# Android mksh has a built-in print, but printf can be a separate process.
 emit() {
-    printf '%s\t' "$1"
-    if [ -n "$2" ]; then
-        printf '%s' "$2" | tr '\t\r\n' '   '
+    local value=${2:-unavailable}
+    case "$value" in
+        *[[:cntrl:]]*) value=$(printf '%s' "$value" | tr '\t\r\n' '   ') ;;
+    esac
+    if [ -n "${KSH_VERSION:-}" ]; then
+        print -r -- "$1	$value"
     else
-        printf '%s' unavailable
+        printf '%s\t%s\n' "$1" "$value"
     fi
-    printf '\n'
 }
 
 read_text() {
