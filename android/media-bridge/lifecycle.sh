@@ -1,7 +1,43 @@
 #!/system/bin/sh
 
-# The caller supplies matches_container, container_pid, enabled,
-# supervisor_active and log. It opens supervisor fd 7 and locks service fd 9.
+# The caller supplies matches_container, enabled, cli and container.
+staging=
+daemon_pid=
+endpoint_id=
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"
+}
+
+lock_bridge() {
+    local attempts=60
+    exec 7<"/proc/$$" || exit 1
+    exec 9>"$runtime/service.lock" || exit 1
+    # A previous worker may still be closing the daemon and its socket.
+    until flock -n 9 9>&9; do
+        [ "$attempts" -gt 0 ] || exit 0
+        sleep 0.2
+        attempts=$((attempts - 1))
+    done
+    exec >"$runtime/service.log" 2>&1
+}
+
+supervisor_active() {
+    # Read through the pinned directory in this shell. A reused PID is not
+    # the original supervisor, and mksh closes fd 7 on external commands.
+    local key state rest
+    while read -r key state rest; do
+        if [ "$key" = State: ]; then
+            case "$state" in ''|Z|X) return 1;; *) return 0;; esac
+        fi
+    done 2>/dev/null </proc/self/fd/7/status
+    return 1
+}
+
+read_container_pid() {
+    bridge_pid=$(timeout 4 "$cli" "--name=$container" pid 2>/dev/null) || return 1
+    case "$bridge_pid" in ''|0*|1|*[!0-9]*) return 1;; esac
+}
 
 same_runtime() {
     [ "$run_path" -ef "/proc/$1/root/run" ] && [ "$pidns" = "$(readlink "/proc/$1/ns/pid")" ]
@@ -85,7 +121,7 @@ serve_container() {
     trap 'exit 0' HUP INT TERM
     if supervisor_active && start_bridge "$pid"; then
         while enabled && supervisor_active && daemon_active && same_runtime "$pid" &&
-              [ "$(container_pid)" = "$pid" ]; do
+              read_container_pid && [ "$bridge_pid" = "$pid" ]; do
             sleep 2
         done
         log "MediaCodec stopped for $container (PID $pid)."

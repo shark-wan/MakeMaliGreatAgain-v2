@@ -19,26 +19,10 @@ runtime=$module/run/media
 container=mmgakdefull
 client=9000
 notice_hash=78082ab4ef3e9758c615c5df6bedd43673264179c77bf9b26f6ffe4481cc77d5
-staging=
-daemon_pid=
-endpoint_id=
 
 [ "$(id -u)" = 0 ] && [ "$(getprop ro.product.model)" = OPD2407 ] && [ -x "$busybox" ] || exit 1
 mkdir -p -m 0700 "$module/run" "$runtime" || exit 1
-exec 7<"/proc/$$" || exit 1
-exec 9>"$runtime/service.lock" || exit 1
-# A previous worker may still be closing the daemon and its socket.
-lock_checks=60
-until flock -n 9 9>&9; do
-    [ "$lock_checks" -gt 0 ] || exit 0
-    sleep 0.2
-    lock_checks=$((lock_checks - 1))
-done
-exec >"$runtime/service.log" 2>&1
-
-log() {
-    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"
-}
+lock_bridge
 
 module_enabled() {
     [ -f "$module/module.prop" ] && [ ! -e "$module/disable" ] && [ ! -e "$module/remove" ]
@@ -46,12 +30,6 @@ module_enabled() {
 
 enabled() {
     module_enabled && [ ! -e "$module/no-vaapi" ]
-}
-
-supervisor_active() {
-    # Pass the pinned supervisor directory to awk even with mksh's close-on-exec default.
-    awk '$1 == "State:" { live=($2 != "Z" && $2 != "X") } END { exit !live }' \
-        /proc/self/fd/7/status 7<&7 2>/dev/null
 }
 
 prepare_android_share() {
@@ -66,13 +44,6 @@ prepare_android_share() {
         }
     fi
     [ -d "$share" ] && [ "$("$busybox" stat -c '%a:%u:%g' "$share")" = 2770:1023:1023 ]
-}
-
-container_pid() {
-    local candidate
-    candidate=$(timeout 4 "$cli" "--name=$container" pid 2>/dev/null) || return 1
-    case "$candidate" in ''|0*|1|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$candidate"
 }
 
 matches_container() {
@@ -110,9 +81,8 @@ while module_enabled; do
         fi
     fi
     if enabled && [ "$(getprop sys.boot_completed)" = 1 ] && [ -x "$cli" ]; then
-        pid=$(container_pid) || pid=
-        if [ -n "$pid" ]; then
-            serve_container "$pid" &
+        if read_container_pid; then
+            serve_container "$bridge_pid" &
             wait "$!" || :
         fi
     fi
